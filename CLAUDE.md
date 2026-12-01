@@ -19,11 +19,14 @@ serving layer specifically:
   full/shutting-down pool rejects fail-closed; graceful drain (no job dropped, no thread leaked);
   **TSan** on all threaded code; fuzz/chaos on request parsing.
 
-## Hard boundary — never link threads into the core
+## Core is a dual build (ADR-0012)
 
-`combolite-core` stays embeddable / no-heap / single-threaded / microcontroller-safe and **must never
-be built with threads**. All concurrency + heap-using runtime lives HERE. Core-level concurrency is
-stakeholder-approval-gated (ADR-0010). The "core stays embeddable" JEV gate enforces this.
+`combolite-core` is a **dual build**: the **embeddable** profile (`CDB_CONCURRENT=OFF`, default) stays
+no-heap / single-threaded / microcontroller-safe — the "no malloc/threads in core" gate runs on THAT
+build; the **concurrent** profile (`CDB_CONCURRENT=ON`) MAY use heap/threads in-core. combolite-serve
+links the **concurrent** profile and **consumes the core by including its `src/` headers directly** (no
+facade — ADR-0012 superseded ADR-0011). combolite-serve still owns the server-class runtime (pool,
+non-blocking API, async I/O) and remains stdlib-only for its own primitives.
 
 ## Applied rule modules
 @~/.claude/rules/lang-cpp.md
@@ -45,8 +48,8 @@ stakeholder-approval-gated (ADR-0010). The "core stays embeddable" JEV gate enfo
 
 - C11, `-Wall -Wextra -Wpedantic -Werror`. `cmake -DCDBS_SANITIZE=address` (ASan+UBSan) and
   `-DCDBS_SANITIZE=thread` (TSan, the data-race gate) are both merge-blocking for threaded code.
-- Depends on `combolite-core`; the core's session API (`cdb_db`) must be a **public** header for the
-  per-worker-session binding (a core prerequisite tracked separately).
+- Depends on `combolite-core` (concurrent profile); binds per-worker sessions by including the core's
+  `src/cdb_db.h` directly (ADR-0012 — no facade, no public-header prerequisite).
 
 ## Slices (ADR-0010)
 
