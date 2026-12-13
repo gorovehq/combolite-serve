@@ -19,18 +19,12 @@
 
 #include <stddef.h>
 
+#include "combolite_serve/cdbs_future.h" /* cdbs_future, cdbs_task_fn (SV2) */
+#include "combolite_serve/cdbs_status.h" /* cdbs_status (shared leaf header) */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Status codes. 0 is success; errors are negative, like combolite-core. */
-typedef enum cdbs_status {
-    CDBS_OK = 0,
-    CDBS_E_INVALID_ARG = -1, /* NULL argument, zero workers, or zero capacity */
-    CDBS_E_NOMEM = -2,       /* allocation or thread-primitive creation failed */
-    CDBS_E_SHUTDOWN = -3,    /* submit after shutdown began (fail closed) */
-    CDBS_E_AGAIN = -4        /* non-blocking submit found the queue full */
-} cdbs_status;
 
 /* A unit of work: fn(arg) runs on a worker thread. fn must not block forever and
  * owns the lifetime of whatever arg points at. */
@@ -53,6 +47,20 @@ cdbs_status cdbs_pool_submit(cdbs_pool *p, cdbs_job_fn fn, void *arg);
 
 /* As cdbs_pool_submit but never blocks: CDBS_E_AGAIN if the queue is full. */
 cdbs_status cdbs_pool_try_submit(cdbs_pool *p, cdbs_job_fn fn, void *arg);
+
+/* Non-blocking async submit (SV2): enqueues the result-carrying task fn(arg) and
+ * publishes a completion future WITHOUT blocking the caller's thread. On CDBS_OK,
+ * *out receives a future the caller must eventually cdbs_future_release. On any error
+ * nothing is queued and *out is left NULL:
+ *   CDBS_OK            -> future published in *out
+ *   CDBS_E_AGAIN       -> bounded queue full (it does NOT wait for a slot)
+ *   CDBS_E_SHUTDOWN    -> shutdown has begun (fail closed -- task NOT queued)
+ *   CDBS_E_INVALID_ARG -> p, fn, or out is NULL
+ *   CDBS_E_NOMEM       -> future allocation / thread-primitive init failed
+ * Never blocks, never sleeps; takes the pool lock only for a bounded critical section
+ * (the future is allocated before the lock is taken). */
+cdbs_status cdbs_pool_submit_async(cdbs_pool *p, cdbs_task_fn fn, void *arg,
+                                   cdbs_future **out);
 
 /* Stops accepting new jobs, lets the workers DRAIN every already-queued job,
  * joins all workers, and frees the pool. Idempotent-safe to call once; p is

@@ -1,0 +1,14 @@
+# Interim C line-coverage waiver (master §4 time-boxed, documented, owned exception).
+#
+# The SV2 completion API (cdbs_future + cdbs_pool_submit_async, ADR-0014 M0) is
+# fully tested for reachable code, but the allocation / C11 thread-primitive
+# FAILURE cleanup ladders (malloc / mtx_init / cnd_init failure -> goto nomem_pre_*
+# in cdbs_pool.c and the CDBS_E_NOMEM paths in cdbs_future.c) cannot be exercised
+# without fault injection, so aggregate line coverage sits at ~79.9%.
+#
+# This lowers the floor to 79 as an interim measure. It is OWNED + TIME-BOXED and
+# ratchets back to the §4 90% default once the fault-injection seam lands:
+#   waiver -> gorovehq/combolite-serve#3 (add alloc/primitive fault seam + restore 90)
+line_min = 79
+waiver = "gorovehq/combolite-serve#3"
+expiry = "2027-03-13"

@@ -17,11 +17,25 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_library(cdbs_serve STATIC src/cdbs_pool.c)
+# Red->green behavioral lever (ADR-0010 gate; SV2 design §10): when ON, the future
+# completion latch is skipped so the poll/wait tests go RED -- proving the completion
+# signal is load-bearing. OFF (default) = green.
+option(CDBS_SV2_NO_COMPLETE_SIGNAL
+       "Drop the future completion signal (red->green behavioral gate)" OFF)
+
+add_library(cdbs_serve STATIC src/cdbs_pool.c src/cdbs_future.c)
 target_include_directories(cdbs_serve PUBLIC include)
 target_link_libraries(cdbs_serve PUBLIC Threads::Threads)
+if(CDBS_SV2_NO_COMPLETE_SIGNAL)
+  target_compile_definitions(cdbs_serve PRIVATE CDBS_SV2_NO_COMPLETE_SIGNAL)
+endif()
 
 enable_testing()
+
 add_executable(test_pool tests/test_pool.c)
 target_link_libraries(test_pool PRIVATE cdbs_serve)
 add_test(NAME test_pool COMMAND test_pool)
+
+add_executable(test_future tests/test_future.c)
+target_link_libraries(test_future PRIVATE cdbs_serve)
+add_test(NAME test_future COMMAND test_future)
