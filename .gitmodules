@@ -1,0 +1,3 @@
+[submodule "third_party/combolite-core"]
+	path = third_party/combolite-core
+	url = https://github.com/gorovehq/combolite-core.git
