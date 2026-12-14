@@ -1,0 +1,125 @@
+/* combolite-serve: the C ABI (port) for KV over core cdb_doc -- slice B0a.
+ *
+ * ADR-0010 (shape + stability contract) / ADR-0011 (bounded arithmetic + RAII).
+ * ADR-0009 split the JEV DataStorePort binding into a stable C ABI (THIS file --
+ * the *port*) and a thin Python cffi adapter over it (the *adapter*, slice B0b).
+ *
+ * THIS IS THE VERSIONED, STABLE PORT SURFACE external consumers bind to.
+ * Its contract (do not break without bumping CDBS_ABI_VERSION):
+ *   - Opaque handle. cdbs_store is incomplete here: NO core cdb_db / cdb_doc
+ *     pointer or internal field ever crosses this boundary. Callers hold only a
+ *     cdbs_store *.
+ *   - Caller-owned buffers. Every key/value/output buffer is owned and sized by
+ *     the caller; the library copies into them and never retains a caller
+ *     pointer past the call. cdbs_kv_get reports the needed size via *out_len.
+ *   - Typed status. Every call returns a cdbs_status (cdbs_status.h); *out
+ *     parameters are meaningful only on CDBS_OK unless documented otherwise
+ *     (cdbs_kv_get sets *out_len on CDBS_E_BUFFER_TOO_SMALL too).
+ *   - Fail-closed. Any NULL required argument or out-of-contract input returns a
+ *     typed error with NO state mutation and NO read/write past any buffer.
+ *   - Bounded (CWE-190). klen/vlen/cap are validated against the CDBS_MAX_*
+ *     constants up front; no size/index/allocation arithmetic is performed on an
+ *     unchecked length. Oversize input is rejected (CDBS_E_TOO_LARGE), nothing
+ *     stored.
+ *   - extern "C", sync only.
+ *
+ * SEAM (deferred, do NOT rely on it as a security boundary in B0a): `namespace`
+ * is an UNAUTHENTICATED caller label that names the underlying core document
+ * pool. Server-side derivation of the namespace from an authenticated principal
+ * (and cross-namespace access control / multi-tenant isolation) is slice B3/M4;
+ * this port shape is chosen so it does not foreclose that -- the label simply
+ * becomes principal-derived there. Treat every key/value length as hostile.
+ *
+ * Trust boundary: an untrusted caller (ultimately Python, via B0b) -> this ABI.
+ * All validation is server-side-of-the-boundary, every call, fail-closed.
+ */
+#ifndef COMBOLITE_SERVE_CDBS_ABI_H
+#define COMBOLITE_SERVE_CDBS_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "combolite_serve/cdbs_status.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Monotonic version of this port surface. Additive changes (new symbols) bump
+ * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
+ * the MAJOR it binds against. */
+#define CDBS_ABI_VERSION_MAJOR 0u
+#define CDBS_ABI_VERSION_MINOR 1u
+#define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
+
+/* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
+ * strictly greater than its bound is rejected with CDBS_E_TOO_LARGE before any
+ * arithmetic, allocation, or memcpy touches it. These are deliberately modest
+ * server-side caps, well below the core's own limits; they can be raised in a
+ * later slice (additive -- raising a cap never breaks a bound caller).
+ *   - key:   up to 512 bytes.
+ *   - value: up to 64 KiB.
+ *   - namespace label: up to 128 bytes (names the core document pool). */
+#define CDBS_MAX_KEY_LEN ((size_t)512u)
+#define CDBS_MAX_VAL_LEN ((size_t)(64u * 1024u))
+#define CDBS_MAX_NAMESPACE_LEN ((size_t)128u)
+
+/* The opaque store handle. Wraps a core cdb_db + a namespace label + an
+ * in-handle key->entry index; its layout is PRIVATE to cdbs_abi.c. */
+typedef struct cdbs_store cdbs_store;
+
+/* Opens (creating if absent) a KV store at `path` under the caller label
+ * `namespace`, yielding an opaque handle via *out.
+ *
+ * `path` is a filesystem base path owned by the core host environment; its
+ * parent directory must exist. `namespace` names the underlying core document
+ * pool (1..CDBS_MAX_NAMESPACE_LEN bytes; see the SEAM note above).
+ *
+ * Returns CDBS_OK and sets *out to a non-NULL handle on success. On ANY error
+ * *out is set to NULL and nothing is leaked (owner-bound RAII, ADR-0011):
+ *   CDBS_E_INVALID_ARG   out / path / namespace NULL, or namespace empty.
+ *   CDBS_E_TOO_LARGE     strlen(namespace) > CDBS_MAX_NAMESPACE_LEN.
+ *   CDBS_E_NOMEM         an allocation or the core open failed (partial-open
+ *                        acquisitions are released before returning). */
+cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *namespace);
+
+/* Stores `val` (vlen bytes) under `key` (klen bytes); a second put on the same
+ * key replaces the prior value (upsert). key/val are copied; neither pointer is
+ * retained. Returns:
+ *   CDBS_OK              stored.
+ *   CDBS_E_INVALID_ARG   s / key / val NULL, or klen == 0.
+ *   CDBS_E_TOO_LARGE     klen > CDBS_MAX_KEY_LEN or vlen > CDBS_MAX_VAL_LEN
+ *                        (nothing stored).
+ *   CDBS_E_NOMEM         a key-index slot / allocation / core write failed
+ *                        (nothing committed).
+ * A zero-length value (vlen == 0, val non-NULL) is permitted and round-trips as
+ * an empty value. */
+cdbs_status cdbs_kv_put(cdbs_store *s, const uint8_t *key, size_t klen, const uint8_t *val,
+                        size_t vlen);
+
+/* Copies the value stored under `key` into the caller-owned buffer `buf` (cap
+ * bytes) and reports its length via *out_len. Returns:
+ *   CDBS_OK                 copied vlen bytes; *out_len == vlen.
+ *   CDBS_E_INVALID_ARG      s / key / buf / out_len NULL, or klen == 0. (buf may
+ *                           be NULL only if cap == 0, used as a size probe;
+ *                           then a found key returns CDBS_E_BUFFER_TOO_SMALL
+ *                           with *out_len = needed and nothing written.)
+ *   CDBS_E_TOO_LARGE        klen > CDBS_MAX_KEY_LEN or cap > CDBS_MAX_VAL_LEN.
+ *   CDBS_E_NOT_FOUND        no value is stored under key; *out_len = 0.
+ *   CDBS_E_BUFFER_TOO_SMALL cap < stored length; *out_len = needed length,
+ *                           NO byte written to buf.
+ * out_len is set on CDBS_OK, CDBS_E_NOT_FOUND, and CDBS_E_BUFFER_TOO_SMALL. */
+cdbs_status cdbs_kv_get(cdbs_store *s, const uint8_t *key, size_t klen, uint8_t *buf, size_t cap,
+                        size_t *out_len);
+
+/* Closes `s`, releasing every owned resource exactly once. Returns CDBS_OK on a
+ * live handle. CDBS_E_INVALID_ARG on NULL (the guarded misuse path): after a
+ * successful close the handle is invalid and the caller MUST NOT reuse it --
+ * null the pointer, as with free(). */
+cdbs_status cdbs_store_close(cdbs_store *s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* COMBOLITE_SERVE_CDBS_ABI_H */

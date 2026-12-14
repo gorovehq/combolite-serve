@@ -1,0 +1,493 @@
+/* combolite-serve: the C ABI (port) for KV over core cdb_doc -- slice B0a.
+ *
+ * Implements cdbs_abi.h by COMPOSING combolite-core's document store (cdb_doc on
+ * cdb_db); the pinned core is never modified (ADR-0006/0012). A KV value is
+ * stored as a one-field core document object {1: binary(value)}; the key->entry
+ * mapping (core documents are keyed by an allocated uint64_t entry, not by
+ * bytes) is an in-handle bounded index. See ADR-0010 (ABI shape) and ADR-0011
+ * (bounded arithmetic / owner-bound RAII) for the why.
+ *
+ * Discipline (ADR-0011):
+ *   - CWE-190: every untrusted length is bounded against a CDBS_MAX_* constant
+ *     BEFORE any arithmetic / allocation / memcpy; size math uses the checked
+ *     helpers below; nothing is computed on an unchecked length.
+ *   - RAII: the handle owns every heap buffer + the core db; store_free() releases
+ *     whatever is non-NULL, so partial-open failure (any step) leaks nothing and
+ *     no half-built handle escapes (*out stays NULL on error). close frees once.
+ *
+ * The core's own headers are consumed from its src/ directly (ADR-0012: the core
+ * exposes src/ only as PRIVATE on the `combolite` target); this translation unit
+ * is the only place core types are in scope -- none crosses the ABI.
+ */
+#include "combolite_serve/cdbs_abi.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "combolite/cdb_common.h"
+#include "combolite/cdb_env.h"
+#include "combolite/cdb_value.h"
+
+#include "cdb_db.h"
+#include "cdb_doc.h"
+#include "cdb_header.h"
+#include "cdb_index.h"
+#include "cdb_pager.h"
+
+/* Handle validity sentinels: a live handle carries LIVE; close poisons to DEAD.
+ * Guards NULL / never-opened / already-closed misuse fail-closed (reading a
+ * freed handle is undefined, as with any C pointer -- callers null after close). */
+#define CDBS_STORE_MAGIC_LIVE 0x43425341u /* "CBSA" */
+#define CDBS_STORE_MAGIC_DEAD 0xDEAD0B0Au
+
+/* The document field id under which a KV value is stored, and the most keys one
+ * store tracks in B0a (bounded; a new key past this is CDBS_E_NOMEM, nothing
+ * stored). */
+#define CDBS_DOC_FIELD_VALUE 1u
+#define CDBS_MAX_KEYS ((size_t)4096u)
+
+/* Fixed page-size class for the composed core db (4 KiB). */
+#define CDBS_PAGE_LOG2 12u
+#define CDBS_PAGE ((size_t)1u << CDBS_PAGE_LOG2)
+
+/* One key->entry mapping in the in-handle index. `key` is an owned copy. */
+typedef struct cdbs_key_slot {
+    uint8_t *key;
+    size_t klen;
+    uint64_t entry;
+} cdbs_key_slot;
+
+/* PRIVATE layout of the opaque handle. All pointers are owner-bound: store_free
+ * releases every non-NULL one exactly once. */
+struct cdbs_store {
+    uint32_t magic;
+
+    /* Core database + its host environment (by value; env points into he). */
+    cdb_db db;
+    cdb_hostenv he;
+    cdb_env env;
+    int db_open;       /* 1 once cdb_db_open succeeded (so close calls cdb_db_close) */
+    uint64_t store_id; /* the core document pool named by `namespace` */
+
+    /* Caller-owned core config buffers, all heap, outliving the db. */
+    cdb_db_config cfg;
+    uint8_t *arena;
+    cdb_pager_node *nodes;
+    cdb_free_extent *free_list;
+    uint8_t *record_buf;
+    uint8_t *cat_work_bytes;
+    cdb_index_entry *cat_entries;
+    uint8_t *cat_page;
+    uint8_t *doc_buffers;
+    uint8_t *doc_stage;
+
+    /* Serve work buffers: encode (build the doc body) and decode (cdb_doc_get). */
+    uint8_t *enc_buf;
+    size_t enc_cap;
+    uint8_t *dec_buf;
+    size_t dec_cap;
+
+    /* Namespace label (owned copy, NUL-terminated) + the in-handle key index. */
+    char *ns;
+    size_t ns_len;
+    cdbs_key_slot *index;
+    size_t index_count;
+};
+
+/* --------------------------------------------------------- checked arithmetic
+ * Saturating add that fails closed on overflow (CWE-190). Inputs here are always
+ * already bounded by CDBS_MAX_*, so overflow is unreachable in practice; the
+ * guard is defense in depth so no unchecked add ever feeds an allocation. */
+static int cdbs_add_size(size_t a, size_t b, size_t *out)
+{
+    if (a > SIZE_MAX - b)
+        return 0; /* would overflow */
+    *out = a + b;
+    return 1;
+}
+
+/* Maps a core cdb_status to the ABI's cdbs_status for the composed paths. A
+ * core error that B0a does not expect becomes CDBS_E_NOMEM (fail-closed: an
+ * internal failure, not a caller contract outcome). */
+static cdbs_status map_core_status(cdb_status st)
+{
+    switch (st) {
+    case CDB_OK:
+        return CDBS_OK;
+    case CDB_E_NOT_FOUND:
+        return CDBS_E_NOT_FOUND;
+    case CDB_E_BUFFER_TOO_SMALL:
+        return CDBS_E_BUFFER_TOO_SMALL;
+    default:
+        return CDBS_E_NOMEM;
+    }
+}
+
+/* ------------------------------------------------------------- RAII teardown
+ * Releases every resource the handle owns, in reverse acquisition order, then
+ * frees the handle itself. Safe on a partially-built handle (every field is
+ * NULL/zero until acquired). Does NOT read the magic (callers gate on it). */
+static void store_free(cdbs_store *s)
+{
+    size_t i;
+
+    if (s == NULL)
+        return;
+
+    if (s->db_open)
+        (void)cdb_db_close(&s->db); /* best-effort: we are tearing down regardless */
+
+    if (s->index != NULL) {
+        for (i = 0; i < s->index_count; i++)
+            free(s->index[i].key);
+        free(s->index);
+    }
+    free(s->ns);
+    free(s->dec_buf);
+    free(s->enc_buf);
+    free(s->doc_stage);
+    free(s->doc_buffers);
+    free(s->cat_page);
+    free(s->cat_entries);
+    free(s->cat_work_bytes);
+    free(s->record_buf);
+    free(s->free_list);
+    free(s->nodes);
+    free(s->arena);
+
+    s->magic = CDBS_STORE_MAGIC_DEAD;
+    free(s);
+}
+
+/* Allocates the core config buffers and wires cfg. Returns CDBS_OK or
+ * CDBS_E_NOMEM (caller tears the handle down on failure). */
+static cdbs_status store_alloc_buffers(cdbs_store *s)
+{
+    const size_t page = CDBS_PAGE;
+    const size_t node_cap = 128u;
+    const size_t free_cap = 4096u;
+    /* The catalog index needs at least this many work entries for the page size
+     * (cdb_index setup rejects a smaller cap, CDB_E_INVALID_ARG). */
+    const size_t cat_entries_cap = cdb_index_entries_needed(page);
+    /* doc_max: largest document body. A body is {1: binary(value)}, so it is the
+     * value plus a small, fixed envelope; 1 KiB of headroom covers the object +
+     * directory + binary tag/length overhead for any value up to CDBS_MAX_VAL_LEN. */
+    const size_t doc_max = CDBS_MAX_VAL_LEN + 1024u;
+    size_t arena_size;
+    size_t record_sz;
+    size_t cat_work_sz;
+    size_t doc_bufs_sz;
+    size_t doc_stage_sz = 8u * page;
+
+    /* All sizes below are built from compile-time constants bounded well under
+     * SIZE_MAX; the checked add is defense in depth (CWE-190). */
+    arena_size = (node_cap * 2u + 2u) * page;
+    if (!cdbs_add_size(doc_max, 2u * page, &record_sz))
+        return CDBS_E_NOMEM;
+    cat_work_sz = cdb_index_work_size(page);
+    if (cat_work_sz < 32u * 1024u)
+        cat_work_sz = 32u * 1024u;
+    doc_bufs_sz = cdb_doc_buffers_size(page, doc_max);
+
+    s->arena = malloc(arena_size);
+    s->nodes = calloc(node_cap, sizeof *s->nodes);
+    s->free_list = calloc(free_cap, sizeof *s->free_list);
+    s->record_buf = malloc(record_sz);
+    s->cat_work_bytes = malloc(cat_work_sz);
+    s->cat_entries = calloc(cat_entries_cap, sizeof *s->cat_entries);
+    s->cat_page = malloc(page);
+    s->doc_buffers = malloc(doc_bufs_sz);
+    s->doc_stage = malloc(doc_stage_sz);
+    s->enc_cap = doc_max;
+    s->enc_buf = malloc(s->enc_cap);
+    s->dec_cap = doc_max;
+    s->dec_buf = malloc(s->dec_cap);
+    s->index = calloc(CDBS_MAX_KEYS, sizeof *s->index);
+
+    if (s->arena == NULL || s->nodes == NULL || s->free_list == NULL || s->record_buf == NULL ||
+        s->cat_work_bytes == NULL || s->cat_entries == NULL || s->cat_page == NULL ||
+        s->doc_buffers == NULL || s->doc_stage == NULL || s->enc_buf == NULL ||
+        s->dec_buf == NULL || s->index == NULL)
+        return CDBS_E_NOMEM;
+
+    memset(&s->cfg, 0, sizeof s->cfg);
+    s->cfg.pager.arena = s->arena;
+    s->cfg.pager.arena_size = arena_size;
+    s->cfg.pager.nodes = s->nodes;
+    s->cfg.pager.node_cap = (unsigned)node_cap;
+    s->cfg.pager.free_list = s->free_list;
+    s->cfg.pager.free_cap = (unsigned)free_cap;
+    s->cfg.record_buf = s->record_buf;
+    s->cfg.record_buf_size = record_sz;
+    s->cfg.catalog_work.bytes = s->cat_work_bytes;
+    s->cfg.catalog_work.bytes_size = cat_work_sz;
+    s->cfg.catalog_work.entries = s->cat_entries;
+    s->cfg.catalog_work.entries_cap = (unsigned)cat_entries_cap;
+    s->cfg.catalog_page = s->cat_page;
+    s->cfg.doc_buffers = s->doc_buffers;
+    s->cfg.doc_max = doc_max;
+    s->cfg.doc_stage = s->doc_stage;
+    s->cfg.doc_stage_size = doc_stage_sz;
+    s->cfg.durability = CDB_DURABILITY_FULL;
+    return CDBS_OK;
+}
+
+/* Opens the core db at `path` and finds-or-creates the document pool `ns`. */
+static cdbs_status store_open_core(cdbs_store *s, const char *path)
+{
+    cdb_header h;
+    cdb_status st;
+    uint64_t id = 0;
+    int found = 0;
+
+    cdb_hostenv_init(&s->he, &s->env);
+
+    memset(&h, 0, sizeof h);
+    h.order = CDB_ORDER_LITTLE;
+    h.layout_flags = CDB_LAYOUT_ADDR64;
+    h.default_page_log2 = (uint8_t)CDBS_PAGE_LOG2;
+    memset(h.db_id, 0x5D, sizeof h.db_id);
+
+    st = cdb_db_open(&s->db, &s->env, path, &s->cfg, &h);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+    s->db_open = 1;
+
+    st = cdb_db_find_store(&s->db, s->ns, s->ns_len, &id, &found);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+    if (!found) {
+        st = cdb_db_create_store(&s->db, s->ns, s->ns_len, CDB_MODEL_DOCUMENT, &id);
+        if (st != CDB_OK)
+            return CDBS_E_NOMEM;
+    }
+    s->store_id = id;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *namespace)
+{
+    cdbs_store *s;
+    size_t ns_len;
+    cdbs_status rc;
+
+    if (out == NULL)
+        return CDBS_E_INVALID_ARG;
+    *out = NULL; /* fail-closed: no half-built handle escapes */
+    if (path == NULL || namespace == NULL)
+        return CDBS_E_INVALID_ARG;
+
+    ns_len = strlen(namespace);
+    if (ns_len == 0)
+        return CDBS_E_INVALID_ARG;
+    if (ns_len > CDBS_MAX_NAMESPACE_LEN)
+        return CDBS_E_TOO_LARGE;
+
+    s = calloc(1, sizeof *s);
+    if (s == NULL)
+        return CDBS_E_NOMEM;
+    s->magic = CDBS_STORE_MAGIC_LIVE;
+
+    /* Owned namespace copy (NUL-terminated). ns_len bounded above, +1 cannot
+     * overflow (CWE-190). */
+    s->ns = malloc(ns_len + 1u);
+    if (s->ns == NULL) {
+        store_free(s);
+        return CDBS_E_NOMEM;
+    }
+    memcpy(s->ns, namespace, ns_len);
+    s->ns[ns_len] = '\0';
+    s->ns_len = ns_len;
+
+    rc = store_alloc_buffers(s);
+    if (rc != CDBS_OK) {
+        store_free(s); /* releases the partial acquisitions */
+        return rc;
+    }
+
+    rc = store_open_core(s, path);
+    if (rc != CDBS_OK) {
+        store_free(s); /* partial-open: core (if opened) + all buffers freed */
+        return rc;
+    }
+
+    *out = s;
+    return CDBS_OK;
+}
+
+/* Linear lookup in the in-handle key index. Returns the slot index via *pos and
+ * 1 if found, else 0. */
+static int index_find(const cdbs_store *s, const uint8_t *key, size_t klen, size_t *pos)
+{
+    size_t i;
+    for (i = 0; i < s->index_count; i++) {
+        if (s->index[i].klen == klen && memcmp(s->index[i].key, key, klen) == 0) {
+            *pos = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Encodes {1: binary(val[0..vlen))} into s->enc_buf; sets *body_len. */
+static cdbs_status encode_value(cdbs_store *s, const uint8_t *val, size_t vlen, size_t *body_len)
+{
+    cdb_value_writer w;
+    cdb_value_writer_init(&w, s->enc_buf, s->enc_cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    cdb_value_begin_object(&w);
+    cdb_value_field(&w, CDBS_DOC_FIELD_VALUE);
+    cdb_value_write_binary(&w, val, vlen);
+    cdb_value_end_object(&w);
+    if (w.error != CDB_OK)
+        return CDBS_E_NOMEM; /* enc_buf is sized for CDBS_MAX_VAL_LEN; a failure is internal */
+    *body_len = cdb_value_writer_len(&w);
+    return CDBS_OK;
+}
+
+/* Commits a document write (insert or replace) inside its own transaction.
+ * For a new key, `entry_in` is ignored and the fresh entry is returned via
+ * *entry_out; for an existing key, replaces entry_in. */
+static cdbs_status commit_doc(cdbs_store *s, int is_new, uint64_t entry_in, const uint8_t *body,
+                             size_t body_len, uint64_t *entry_out)
+{
+    cdb_status st;
+    uint64_t entry = entry_in;
+
+    st = cdb_tx_begin(&s->db, CDB_DURABILITY_DEFAULT);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+
+    if (is_new)
+        st = cdb_doc_insert(&s->db, s->store_id, NULL, 0, body, body_len, &entry);
+    else
+        st = cdb_doc_replace(&s->db, s->store_id, entry_in, NULL, 0, body, body_len);
+
+    if (st != CDB_OK) {
+        (void)cdb_tx_abort(&s->db);
+        return map_core_status(st);
+    }
+
+    st = cdb_tx_commit(&s->db);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+
+    if (is_new)
+        *entry_out = entry;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_kv_put(cdbs_store *s, const uint8_t *key, size_t klen, const uint8_t *val,
+                        size_t vlen)
+{
+    size_t pos = 0;
+    int found;
+    size_t body_len = 0;
+    cdbs_status rc;
+    uint8_t *key_copy = NULL;
+    uint64_t entry = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || key == NULL || val == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (klen == 0)
+        return CDBS_E_INVALID_ARG;
+#ifndef CDBS_ABI_CHAOS
+    /* CWE-190 bound checks: reject before any arithmetic/alloc/memcpy. The chaos
+     * build (red->green gate) skips them so the oversize test goes RED. */
+    if (klen > CDBS_MAX_KEY_LEN || vlen > CDBS_MAX_VAL_LEN)
+        return CDBS_E_TOO_LARGE;
+#endif
+
+    found = index_find(s, key, klen, &pos);
+
+    /* New key: reserve capacity + the owned key copy BEFORE touching core, so a
+     * failure here never leaves an orphaned document (nothing committed yet). */
+    if (!found) {
+        if (s->index_count >= CDBS_MAX_KEYS)
+            return CDBS_E_NOMEM;
+        key_copy = malloc(klen);
+        if (key_copy == NULL)
+            return CDBS_E_NOMEM;
+        memcpy(key_copy, key, klen);
+    }
+
+    rc = encode_value(s, val, vlen, &body_len);
+    if (rc != CDBS_OK) {
+        free(key_copy);
+        return rc;
+    }
+
+    rc = commit_doc(s, !found, found ? s->index[pos].entry : 0u, s->enc_buf, body_len, &entry);
+    if (rc != CDBS_OK) {
+        free(key_copy);
+        return rc;
+    }
+
+    if (!found) {
+        s->index[s->index_count].key = key_copy;
+        s->index[s->index_count].klen = klen;
+        s->index[s->index_count].entry = entry;
+        s->index_count++;
+    }
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_kv_get(cdbs_store *s, const uint8_t *key, size_t klen, uint8_t *buf, size_t cap,
+                        size_t *out_len)
+{
+    size_t pos = 0;
+    cdb_status st;
+    cdb_value doc;
+    cdb_value field;
+    size_t body_len = 0;
+    size_t need;
+    int found_field = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || key == NULL || out_len == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (klen == 0)
+        return CDBS_E_INVALID_ARG;
+    if (buf == NULL && cap != 0) /* a NULL buffer is only valid as a 0-cap size probe */
+        return CDBS_E_INVALID_ARG;
+    if (klen > CDBS_MAX_KEY_LEN || cap > CDBS_MAX_VAL_LEN)
+        return CDBS_E_TOO_LARGE;
+
+    *out_len = 0;
+
+    if (!index_find(s, key, klen, &pos))
+        return CDBS_E_NOT_FOUND;
+
+    st = cdb_doc_get(&s->db, s->store_id, s->index[pos].entry, 0u, s->dec_buf, s->dec_cap,
+                     &body_len, NULL, 0, NULL, NULL);
+    if (st != CDB_OK)
+        return map_core_status(st);
+
+    if (cdb_value_read(s->dec_buf, body_len, CDB_ORDER_LITTLE, &doc) != CDB_OK ||
+        doc.type != CDB_TYPE_OBJECT)
+        return CDBS_E_NOMEM; /* internal: we wrote an object, so this cannot happen */
+    if (cdb_value_object_get(&doc, CDB_ORDER_LITTLE, CDBS_DOC_FIELD_VALUE, &field, &found_field) !=
+            CDB_OK ||
+        !found_field || field.type != CDB_TYPE_BINARY)
+        return CDBS_E_NOMEM;
+
+    need = field.payload_len;
+    *out_len = need;
+    if (need > cap)
+        return CDBS_E_BUFFER_TOO_SMALL; /* nothing written past cap */
+
+    if (need > 0)
+        memcpy(buf, field.payload, need);
+#ifdef CDBS_ABI_CHAOS
+    /* red->green: corrupt a returned byte so the byte-exact test goes RED. */
+    if (need > 0)
+        buf[0] = (uint8_t)(buf[0] ^ 0xFFu);
+#endif
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_store_close(cdbs_store *s)
+{
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE)
+        return CDBS_E_INVALID_ARG; /* guarded: NULL / never-opened / already-closed misuse */
+    store_free(s);                 /* poisons magic, releases every owned resource, frees handle */
+    return CDBS_OK;
+}

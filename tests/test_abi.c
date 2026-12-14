@@ -1,0 +1,365 @@
+/* Adversarial C unit test for the B0a C ABI (cdbs_abi.h) -- ctest, ASan+UBSan.
+ *
+ * This is the first external consumer of the untrusted FFI boundary, so the
+ * suite is adversarial: round-trip + upsert, every fail-closed / bounds branch
+ * (NULL args, oversize, overflow probes near SIZE_MAX, buffer-too-small,
+ * missing key), leak/ownership (open+close, forced partial-open failure,
+ * guarded double-close), and a red->green chaos lever.
+ *
+ * House style (matches tests/test_core_link.c): plain C, no framework
+ * (Efficiency tenet -- serve stays dependency-free), deterministic + hermetic
+ * (a private per-run temp dir, fixed literals, no network/clock/shared state),
+ * caller-owned bounded buffers, fail-closed (any unexpected status aborts the
+ * run rather than asserting success on garbage). The temp dir is removed on exit.
+ *
+ * red->green (ADR-0011 gate): build with -DCDBS_ABI_CHAOS=ON and the ABI either
+ * corrupts a returned byte or skips a bound check, so test_put_get_byte_exact
+ * and/or test_oversize_length_rejected FAIL -- proving those assertions bite.
+ * OFF (default) = green. The lever is serve-local (the pinned core is untouched).
+ */
+#define _XOPEN_SOURCE 700
+
+#include <ftw.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "combolite_serve/cdbs_abi.h"
+
+static int g_failures = 0;
+
+static void check(int cond, const char *what)
+{
+    if (!cond) {
+        fprintf(stderr, "test_abi: FAIL: %s\n", what);
+        g_failures++;
+    }
+}
+
+/* ---------------------------------------------------------- temp-dir harness */
+
+static int rm_entry(const char *path, const struct stat *sb, int type, struct FTW *ftw)
+{
+    (void)sb;
+    (void)type;
+    (void)ftw;
+    return remove(path);
+}
+
+static void rmtree(const char *dir)
+{
+    if (nftw(dir, rm_entry, 8, FTW_DEPTH | FTW_PHYS) != 0)
+        fprintf(stderr, "test_abi: warning: could not fully remove %s\n", dir);
+}
+
+/* Opens a fresh store under a private temp dir; aborts the run if setup fails
+ * (a setup failure is not what we are testing). *dir_out holds the temp dir to
+ * remove; *base_out holds the store base path. */
+static cdbs_store *open_fresh(char *dir_out, size_t dir_cap, char *base_out, size_t base_cap)
+{
+    const char *tmp = getenv("TMPDIR");
+    char tmpl[256];
+    char *dir;
+    cdbs_store *s = NULL;
+
+    if (tmp == NULL || tmp[0] == '\0')
+        tmp = "/tmp";
+    (void)snprintf(tmpl, sizeof tmpl, "%s/cdbs_abi_XXXXXX", tmp);
+    dir = mkdtemp(tmpl);
+    if (dir == NULL) {
+        fprintf(stderr, "test_abi: FATAL: mkdtemp failed\n");
+        exit(2);
+    }
+    (void)snprintf(dir_out, dir_cap, "%s", dir);
+    (void)snprintf(base_out, base_cap, "%s/db", dir);
+
+    if (cdbs_store_open(&s, base_out, "tenant_a") != CDBS_OK || s == NULL) {
+        fprintf(stderr, "test_abi: FATAL: cdbs_store_open failed in setup\n");
+        rmtree(dir);
+        exit(2);
+    }
+    return s;
+}
+
+/* ------------------------------------------------------------------- AC1/AC10 */
+
+static void test_open_close_roundtrip(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+
+    check(s != NULL, "open returns a non-NULL opaque handle");
+    check(cdbs_store_close(s) == CDBS_OK, "close of a live handle is CDBS_OK");
+    rmtree(dir);
+}
+
+static void test_double_close_guarded(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+
+    check(cdbs_store_close(s) == CDBS_OK, "first close OK");
+    s = NULL; /* contract: null after close */
+    check(cdbs_store_close(s) == CDBS_E_INVALID_ARG, "second (NULL) close is guarded misuse");
+    rmtree(dir);
+}
+
+/* --------------------------------------------------------------------- AC2/AC3 */
+
+static void test_put_get_byte_exact(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    const uint8_t key[] = {'k', '1'};
+    const uint8_t val[] = {0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x7F, 0x80, 0xFF};
+    uint8_t buf[64];
+    size_t out_len = 0;
+
+    check(cdbs_kv_put(s, key, sizeof key, val, sizeof val) == CDBS_OK, "put OK");
+    memset(buf, 0xAA, sizeof buf);
+    check(cdbs_kv_get(s, key, sizeof key, buf, sizeof buf, &out_len) == CDBS_OK, "get OK");
+    check(out_len == sizeof val, "get out_len == vlen");
+    check(memcmp(buf, val, sizeof val) == 0, "get bytes byte-exact (RED under CDBS_ABI_CHAOS)");
+
+    cdbs_store_close(s);
+    rmtree(dir);
+}
+
+static void test_put_replaces_upsert(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    const uint8_t key[] = {'u', 'p'};
+    const uint8_t v1[] = {1, 2, 3};
+    const uint8_t v2[] = {9, 9, 9, 9, 9};
+    uint8_t buf[32];
+    size_t out_len = 0;
+
+    check(cdbs_kv_put(s, key, sizeof key, v1, sizeof v1) == CDBS_OK, "first put OK");
+    check(cdbs_kv_put(s, key, sizeof key, v2, sizeof v2) == CDBS_OK, "second put OK (upsert)");
+    check(cdbs_kv_get(s, key, sizeof key, buf, sizeof buf, &out_len) == CDBS_OK, "get OK");
+    check(out_len == sizeof v2, "upsert out_len == second value len");
+    check(memcmp(buf, v2, sizeof v2) == 0, "upsert returns the second value, not the first");
+
+    /* A zero-length value is permitted and round-trips as empty. */
+    check(cdbs_kv_put(s, key, sizeof key, v2, 0) == CDBS_OK, "put empty value OK");
+    out_len = 123;
+    check(cdbs_kv_get(s, key, sizeof key, buf, sizeof buf, &out_len) == CDBS_OK, "get empty OK");
+    check(out_len == 0, "empty value out_len == 0");
+
+    cdbs_store_close(s);
+    rmtree(dir);
+}
+
+/* ----------------------------------------------------------------------- AC4 */
+
+static void test_get_missing_key_not_found(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    const uint8_t key[] = {'n', 'o'};
+    uint8_t buf[16];
+    size_t out_len = 777;
+
+    memset(buf, 0x5A, sizeof buf);
+    check(cdbs_kv_get(s, key, sizeof key, buf, sizeof buf, &out_len) == CDBS_E_NOT_FOUND,
+          "get on a never-put key is NOT_FOUND");
+    check(out_len == 0, "NOT_FOUND sets out_len = 0");
+    check(buf[0] == 0x5A, "NOT_FOUND writes nothing to the caller buffer");
+
+    cdbs_store_close(s);
+    rmtree(dir);
+}
+
+/* ----------------------------------------------------------------------- AC5 */
+
+static void test_null_args_rejected(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    const uint8_t k[] = {'x'};
+    const uint8_t v[] = {'y'};
+    uint8_t buf[8];
+    size_t out_len = 0;
+    cdbs_store *h = NULL;
+
+    /* open */
+    check(cdbs_store_open(NULL, base, "n") == CDBS_E_INVALID_ARG, "open NULL out rejected");
+    check(cdbs_store_open(&h, NULL, "n") == CDBS_E_INVALID_ARG, "open NULL path rejected");
+    check(h == NULL, "open leaves *out NULL on bad path arg");
+    check(cdbs_store_open(&h, base, NULL) == CDBS_E_INVALID_ARG, "open NULL namespace rejected");
+    check(h == NULL, "open leaves *out NULL on bad namespace arg");
+    check(cdbs_store_open(&h, base, "") == CDBS_E_INVALID_ARG, "open empty namespace rejected");
+
+    /* put */
+    check(cdbs_kv_put(NULL, k, 1, v, 1) == CDBS_E_INVALID_ARG, "put NULL store rejected");
+    check(cdbs_kv_put(s, NULL, 1, v, 1) == CDBS_E_INVALID_ARG, "put NULL key rejected");
+    check(cdbs_kv_put(s, k, 1, NULL, 1) == CDBS_E_INVALID_ARG, "put NULL val rejected");
+    check(cdbs_kv_put(s, k, 0, v, 1) == CDBS_E_INVALID_ARG, "put klen == 0 rejected");
+
+    /* get */
+    check(cdbs_kv_get(NULL, k, 1, buf, sizeof buf, &out_len) == CDBS_E_INVALID_ARG,
+          "get NULL store rejected");
+    check(cdbs_kv_get(s, NULL, 1, buf, sizeof buf, &out_len) == CDBS_E_INVALID_ARG,
+          "get NULL key rejected");
+    check(cdbs_kv_get(s, k, 1, buf, sizeof buf, NULL) == CDBS_E_INVALID_ARG,
+          "get NULL out_len rejected");
+    check(cdbs_kv_get(s, k, 0, buf, sizeof buf, &out_len) == CDBS_E_INVALID_ARG,
+          "get klen == 0 rejected");
+    check(cdbs_kv_get(s, k, 1, NULL, sizeof buf, &out_len) == CDBS_E_INVALID_ARG,
+          "get NULL buf with cap > 0 rejected");
+
+    cdbs_store_close(s);
+    rmtree(dir);
+}
+
+/* ------------------------------------------------------------------- AC6/AC7 */
+
+static void test_oversize_length_rejected(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    const uint8_t k[] = {'o', 'k'};
+    uint8_t smallval[4] = {1, 1, 1, 1};
+    uint8_t buf[16];
+    size_t out_len = 0;
+    /* A heap value one byte over the value bound (avoids a huge stack array). */
+    size_t big_vlen = CDBS_MAX_VAL_LEN + 1u;
+    uint8_t *bigval = calloc(1, big_vlen);
+    uint8_t bigkey[CDBS_MAX_KEY_LEN + 1u];
+
+    if (bigval == NULL) {
+        fprintf(stderr, "test_abi: FATAL: alloc for oversize probe failed\n");
+        exit(2);
+    }
+    memset(bigkey, 'K', sizeof bigkey);
+
+    /* klen over bound -> TOO_LARGE, nothing stored. (RED under CDBS_ABI_CHAOS.) */
+    check(cdbs_kv_put(s, bigkey, sizeof bigkey, smallval, sizeof smallval) == CDBS_E_TOO_LARGE,
+          "put klen > MAX rejected TOO_LARGE");
+    /* vlen over bound -> TOO_LARGE, nothing stored. (RED under CDBS_ABI_CHAOS.) */
+    check(cdbs_kv_put(s, k, sizeof k, bigval, big_vlen) == CDBS_E_TOO_LARGE,
+          "put vlen > MAX rejected TOO_LARGE");
+    /* nothing was stored under the valid key by the rejected oversize put. */
+    check(cdbs_kv_get(s, k, sizeof k, buf, sizeof buf, &out_len) == CDBS_E_NOT_FOUND,
+          "oversize put stored nothing (get still NOT_FOUND)");
+
+    /* get: klen over bound and cap over bound -> TOO_LARGE. */
+    check(cdbs_kv_get(s, bigkey, sizeof bigkey, buf, sizeof buf, &out_len) == CDBS_E_TOO_LARGE,
+          "get klen > MAX rejected TOO_LARGE");
+    check(cdbs_kv_get(s, k, sizeof k, bigval, big_vlen, &out_len) == CDBS_E_TOO_LARGE,
+          "get cap > MAX rejected TOO_LARGE");
+
+    free(bigval);
+    cdbs_store_close(s);
+    rmtree(dir);
+}
+
+static void test_overflow_probes_rejected(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    const uint8_t k[] = {'p'};
+    const uint8_t v[] = {'q'};
+    uint8_t buf[8];
+    size_t out_len = 0;
+
+    /* Lengths near SIZE_MAX are rejected by the bound check BEFORE any
+     * arithmetic / alloc / memcpy -- no wild allocation, no UB (ASan/UBSan). */
+    check(cdbs_kv_put(s, k, SIZE_MAX, v, 1) == CDBS_E_TOO_LARGE, "put klen SIZE_MAX rejected");
+    check(cdbs_kv_put(s, k, 1, v, SIZE_MAX) == CDBS_E_TOO_LARGE, "put vlen SIZE_MAX rejected");
+    check(cdbs_kv_get(s, k, SIZE_MAX, buf, sizeof buf, &out_len) == CDBS_E_TOO_LARGE,
+          "get klen SIZE_MAX rejected");
+    check(cdbs_kv_get(s, k, 1, buf, SIZE_MAX, &out_len) == CDBS_E_TOO_LARGE,
+          "get cap SIZE_MAX rejected");
+
+    cdbs_store_close(s);
+    rmtree(dir);
+}
+
+/* ----------------------------------------------------------------------- AC8 */
+
+static void test_get_buffer_too_small(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    const uint8_t key[] = {'b', 't', 's'};
+    const uint8_t val[] = {10, 20, 30, 40, 50, 60};
+    uint8_t small[3];
+    size_t out_len = 0;
+
+    check(cdbs_kv_put(s, key, sizeof key, val, sizeof val) == CDBS_OK, "put OK");
+
+    memset(small, 0xC3, sizeof small);
+    check(cdbs_kv_get(s, key, sizeof key, small, sizeof small, &out_len) == CDBS_E_BUFFER_TOO_SMALL,
+          "get with cap < value is BUFFER_TOO_SMALL");
+    check(out_len == sizeof val, "BUFFER_TOO_SMALL sets out_len to the needed size");
+    check(small[0] == 0xC3 && small[1] == 0xC3 && small[2] == 0xC3,
+          "BUFFER_TOO_SMALL writes no byte to the undersized buffer");
+
+    /* 0-cap NULL-buf size probe: a found key reports the needed size. */
+    out_len = 0;
+    check(cdbs_kv_get(s, key, sizeof key, NULL, 0, &out_len) == CDBS_E_BUFFER_TOO_SMALL,
+          "0-cap size probe is BUFFER_TOO_SMALL");
+    check(out_len == sizeof val, "size probe reports needed size");
+
+    cdbs_store_close(s);
+    rmtree(dir);
+}
+
+/* ----------------------------------------------------------------------- AC9 */
+
+static void test_partial_open_failure_no_leak(void)
+{
+    cdbs_store *s = (cdbs_store *)0x1; /* poison: must be set NULL on every failure */
+    char longns[CDBS_MAX_NAMESPACE_LEN + 2u];
+
+    /* Core open fails: a path under a directory that does not exist. Every buffer
+     * + the namespace copy already acquired is freed; *out stays NULL; no half-
+     * built handle escapes (ASan reports zero leaks). */
+    s = (cdbs_store *)0x1;
+    check(cdbs_store_open(&s, "/no/such/dir/cdbs_abi_db", "tenant_x") != CDBS_OK,
+          "open under a nonexistent dir fails");
+    check(s == NULL, "failed open leaves *out NULL (no half-built handle escapes, no leak)");
+
+    /* Oversize namespace: rejected before any core open. */
+    memset(longns, 'N', sizeof longns);
+    longns[sizeof longns - 1u] = '\0';
+    s = (cdbs_store *)0x1;
+    check(cdbs_store_open(&s, "/tmp/unused", longns) == CDBS_E_TOO_LARGE,
+          "oversize namespace rejected TOO_LARGE");
+    check(s == NULL, "oversize-namespace failure leaves *out NULL");
+}
+
+int main(void)
+{
+    printf("test_abi: ABI version %u.%u\n", CDBS_ABI_VERSION_MAJOR, CDBS_ABI_VERSION_MINOR);
+
+    test_open_close_roundtrip();
+    test_double_close_guarded();
+    test_put_get_byte_exact();
+    test_put_replaces_upsert();
+    test_get_missing_key_not_found();
+    test_null_args_rejected();
+    test_oversize_length_rejected();
+    test_overflow_probes_rejected();
+    test_get_buffer_too_small();
+    test_partial_open_failure_no_leak();
+
+    if (g_failures != 0) {
+        fprintf(stderr, "test_abi: %d check(s) FAILED\n", g_failures);
+        return 1;
+    }
+    printf("test_abi: PASS (all B0a C ABI checks)\n");
+    return 0;
+}

@@ -5,7 +5,7 @@ founding design is `combolite-core/docs/adr/0010-async-multithreaded-serving-lay
 decisions local to this module live here as `000N-*.md` (ADR-0001).
 
 New contributors read the log in order. Status is `Proposed` → `Accepted` →
-(`Superseded by 000M`).
+(`Superseded by 000M`). ADRs are **append-only** — superseded, never rewritten.
 
 | # | Title | Status | Date |
 |---|---|---|---|
@@ -18,3 +18,9 @@ New contributors read the log in order. Status is `Proposed` → `Accepted` →
 | [0007](0007-cmake-core-concurrent-coupling.md) | CMake coupling to core's concurrent profile (scoped flags, propagated sanitizer) | Accepted | 2026-12-13 |
 | [0008](0008-core-link-smoke-test.md) | core↔serve coupling smoke test (host env round-trip + red→green lever) | Accepted | 2026-12-13 |
 | [0009](0009-async-python-binding-datastoreport.md) | Async Python binding — DataStorePort (C ABI port + cffi/ctypes adapter) | Proposed | 2026-12-13 |
+| [0010](0010-b0a-c-abi-kv-port.md) | B0a — C ABI (port) for KV over core `cdb_doc` | Proposed | 2026-12-14 |
+| [0011](0011-b0a-bounded-arithmetic-and-raii.md) | B0a — bounded arithmetic (CWE-190) & owner-bound allocation (RAII) at the C ABI | Proposed | 2026-12-14 |
+
+> Note: ADRs 0006–0009 are merged on `main`; this B0a branch was cut before them and carries only
+> 0001–0005 locally plus the B0a records 0010–0011 — the index lists the canonical `main` sequence
+> these rows merge into.
