@@ -1,0 +1,213 @@
+"""Behavioral tests for the combolite_serve :class:`Store` adapter.
+
+Hermetic (tmp_path, no network). Proves the full path
+Python -> cffi -> cdbs_kv_put -> core cdb_doc -> cdbs_kv_get -> Python, plus the
+fail-closed typed boundary and the red->green chaos lever.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from combolite_serve import (
+    Again,
+    CdbsError,
+    InvalidArg,
+    NoMem,
+    Shutdown,
+    Store,
+    StoreClosed,
+    TooLarge,
+)
+from combolite_serve._cdbs import lib
+from combolite_serve.store import _status_to_exc, _validate_bytes
+
+
+def test_put_get_roundtrip_byte_exact(store: Store) -> None:
+    """A value written via Store reads back byte-exact (AC2, THE proof)."""
+    store.put(b"k", b"v")
+    assert store.get(b"k") == b"v"
+
+
+def test_put_upsert_replaces(store: Store) -> None:
+    """A second put on the same key replaces the prior value (upsert)."""
+    store.put(b"k", b"first")
+    store.put(b"k", b"second")
+    assert store.get(b"k") == b"second"
+
+
+def test_empty_value_roundtrips(store: Store) -> None:
+    """A zero-length value round-trips as b'' -- distinct from missing/None."""
+    store.put(b"empty", b"")
+    assert store.get(b"empty") == b""
+
+
+def test_get_missing_returns_none(store: Store) -> None:
+    """A get on a never-put key returns None, not an exception."""
+    assert store.get(b"missing") is None
+
+
+def test_get_buffer_growth_returns_full_value(store: Store) -> None:
+    """A value larger than the initial get buffer returns in full (grow-retry)."""
+    big = b"A" * 4096  # > the wrapper's 256 B initial cap, < the 64 KiB bound
+    store.put(b"big", big)
+    got = store.get(b"big")
+    assert got == big
+    assert got is not None
+    assert len(got) == 4096
+
+
+def test_binary_value_roundtrips(store: Store) -> None:
+    """Arbitrary non-UTF-8 bytes round-trip byte-exact."""
+    blob = bytes(range(256)) * 3
+    store.put(b"blob", blob)
+    assert store.get(b"blob") == blob
+
+
+def test_non_bytes_key_raises_typeerror(store: Store) -> None:
+    """A non-bytes key is rejected before crossing the FFI (TypeError)."""
+    with pytest.raises(TypeError):
+        store.put("str-key", b"v")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        store.get(123)  # type: ignore[arg-type]
+
+
+def test_non_bytes_value_raises_typeerror(store: Store) -> None:
+    """A non-bytes value is rejected before crossing the FFI (TypeError)."""
+    with pytest.raises(TypeError):
+        store.put(b"k", "str-value")  # type: ignore[arg-type]
+
+
+def test_empty_key_raises_invalidarg(store: Store) -> None:
+    """A zero-length key is rejected as InvalidArg on put and get."""
+    with pytest.raises(InvalidArg):
+        store.put(b"", b"v")
+    with pytest.raises(InvalidArg):
+        store.get(b"")
+
+
+def test_oversize_value_raises_too_large(store: Store) -> None:
+    """A value past CDBS_MAX_VAL_LEN raises the typed TooLarge (AC: oversize)."""
+    with pytest.raises(TooLarge):
+        store.put(b"k", b"x" * (int(lib.CDBS_MAX_VAL_LEN) + 1))
+
+
+def test_oversize_key_raises_too_large(store: Store) -> None:
+    """A key past CDBS_MAX_KEY_LEN raises TooLarge on put and get."""
+    big_key = b"k" * (int(lib.CDBS_MAX_KEY_LEN) + 1)
+    with pytest.raises(TooLarge):
+        store.put(big_key, b"v")
+    with pytest.raises(TooLarge):
+        store.get(big_key)
+
+
+def test_use_after_close_raises_typed(store: Store) -> None:
+    """Put/get after close raise StoreClosed -- a clean error, never a segfault."""
+    store.close()
+    with pytest.raises(StoreClosed):
+        store.put(b"k", b"v")
+    with pytest.raises(StoreClosed):
+        store.get(b"k")
+
+
+def test_close_is_idempotent(tmp_path: Path) -> None:
+    """A second close is a safe no-op (the handle is released exactly once)."""
+    s = Store.open(str(tmp_path / "db"), "ns")
+    s.close()
+    s.close()  # no raise, no double-free
+
+
+def test_context_manager_closes(tmp_path: Path) -> None:
+    """The store usable as a context manager closes on exit."""
+    with Store.open(str(tmp_path / "db"), "ns") as s:
+        s.put(b"k", b"v")
+        assert s.get(b"k") == b"v"
+    with pytest.raises(StoreClosed):
+        s.get(b"k")
+
+
+def test_open_empty_namespace_raises_invalidarg(tmp_path: Path) -> None:
+    """An empty namespace is rejected by the ABI as InvalidArg."""
+    with pytest.raises(InvalidArg):
+        Store.open(str(tmp_path / "db"), "")
+
+
+def test_open_oversize_namespace_raises_too_large(tmp_path: Path) -> None:
+    """An oversize namespace label is rejected as TooLarge (ABI open raise path)."""
+    with pytest.raises(TooLarge):
+        Store.open(str(tmp_path / "db"), "n" * (int(lib.CDBS_MAX_NAMESPACE_LEN) + 1))
+
+
+def test_open_non_str_args_raise_typeerror(tmp_path: Path) -> None:
+    """Non-str path/namespace are rejected before crossing (TypeError)."""
+    with pytest.raises(TypeError):
+        Store.open(123, "ns")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Store.open(str(tmp_path / "db"), 123)  # type: ignore[arg-type]
+
+
+def test_status_codes_map_to_typed_outcomes() -> None:
+    """Every ABI error status maps to a precise type; unknown -> CdbsError (AC9)."""
+    assert isinstance(_status_to_exc(lib.CDBS_E_INVALID_ARG), InvalidArg)
+    assert isinstance(_status_to_exc(lib.CDBS_E_NOMEM), NoMem)
+    assert isinstance(_status_to_exc(lib.CDBS_E_SHUTDOWN), Shutdown)
+    assert isinstance(_status_to_exc(lib.CDBS_E_AGAIN), Again)
+    assert isinstance(_status_to_exc(lib.CDBS_E_TOO_LARGE), TooLarge)
+    # An unrecognized / future status falls back to the base, never a bare int.
+    unknown = _status_to_exc(-999)
+    assert isinstance(unknown, CdbsError)
+    assert type(unknown) is CdbsError
+    # No payload bytes leak into the message; only the status code.
+    assert "status=-999" in str(unknown)
+
+
+def test_validate_bytes_passthrough() -> None:
+    """_validate_bytes returns bytes unchanged and rejects other types."""
+    assert _validate_bytes("x", b"abc") == b"abc"
+    with pytest.raises(TypeError):
+        _validate_bytes("x", memoryview(b"abc"))
+
+
+def test_exceptions_carry_no_payload(store: Store) -> None:
+    """A raised error's message never contains the secret value bytes."""
+    secret = b"super-secret-value"
+    with pytest.raises(TooLarge) as ei:
+        store.put(b"k" * (int(lib.CDBS_MAX_KEY_LEN) + 1), secret)
+    assert secret.decode() not in str(ei.value)
+
+
+def test_suite_hermetic_tmp_path(tmp_path: Path) -> None:
+    """Two stores under distinct temp roots do not share state (hermetic)."""
+    a = Store.open(str(tmp_path / "a"), "ns")
+    b = Store.open(str(tmp_path / "b"), "ns")
+    try:
+        a.put(b"k", b"in-a")
+        assert b.get(b"k") is None  # isolated store, no leakage
+        assert a.get(b"k") == b"in-a"
+    finally:
+        a.close()
+        b.close()
+
+
+def test_roundtrip_red_green_chaos(store: Store) -> None:
+    """The byte-exact assertion is load-bearing: chaos corrupts it (red->green).
+
+    Without the chaos lever the round-trip is byte-exact; with ``CDBS_PY_CHAOS``
+    set, ``get`` corrupts the first byte -- so the normal equality assertion
+    WOULD fail. That proves the test exercises the real
+    Python->cffi->C->core->back path, not a stub that always returns the input.
+    """
+    store.put(b"k", b"value")
+    assert store.get(b"k") == b"value"  # green: real path, byte-exact
+
+    os.environ["CDBS_PY_CHAOS"] = "1"
+    try:
+        corrupted = store.get(b"k")
+    finally:
+        os.environ.pop("CDBS_PY_CHAOS", None)
+    assert corrupted is not None
+    assert corrupted != b"value"  # red lever fires -> equality would have failed
+    assert corrupted[1:] == b"value"[1:]  # only the first byte was flipped

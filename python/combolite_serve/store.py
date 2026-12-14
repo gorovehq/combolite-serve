@@ -1,0 +1,193 @@
+"""Synchronous :class:`Store` adapter over the merged combolite-serve C ABI.
+
+``Store`` is the typed Python interface a consumer uses. It owns an **opaque**
+``cdbs_store *`` handle (never dereferenced in Python), validates and bounds
+every input *before* crossing the FFI boundary (defense in depth -- the C ABI
+bounds again, fail-closed), and maps every ``cdbs_status`` to a precise typed
+outcome: a value, ``None`` (not-found), or a typed :mod:`combolite_serve.errors`
+exception. No bare status int or bool ever escapes.
+
+Scope: synchronous only. The asyncio bridge is slice B4 and builds on this sync
+adapter (ADR-0009/0012).
+"""
+
+from __future__ import annotations
+
+import os
+from types import TracebackType
+from typing import Any
+
+from combolite_serve._cdbs import ffi, lib
+from combolite_serve.errors import (
+    Again,
+    CdbsError,
+    InvalidArg,
+    NoMem,
+    Shutdown,
+    StoreClosed,
+    TooLarge,
+)
+
+# Initial caller-owned buffer for ``get``. Most values fit; a larger value
+# triggers a single bounded grow-and-retry on the exact needed length.
+_INITIAL_GET_CAP = 256
+
+# Every ABI error status the adapter may surface -> its typed exception.
+# ``CDBS_OK`` returns, ``CDBS_E_NOT_FOUND`` -> ``None`` and
+# ``CDBS_E_BUFFER_TOO_SMALL`` -> internal grow-and-retry are handled by the
+# callers and are deliberately absent here. An unknown code falls back to the
+# ``CdbsError`` base (fail-closed; no bare int escapes).
+_STATUS_EXC: dict[int, type[CdbsError]] = {
+    int(lib.CDBS_E_INVALID_ARG): InvalidArg,
+    int(lib.CDBS_E_NOMEM): NoMem,
+    int(lib.CDBS_E_SHUTDOWN): Shutdown,
+    int(lib.CDBS_E_AGAIN): Again,
+    int(lib.CDBS_E_TOO_LARGE): TooLarge,
+}
+
+
+def _status_to_exc(status: int) -> CdbsError:
+    """Map a non-OK ``cdbs_status`` to its typed exception instance.
+
+    An unrecognized status maps to the :class:`~combolite_serve.errors.CdbsError`
+    base rather than being swallowed -- fail-closed, no bare status escapes.
+    """
+    exc_cls = _STATUS_EXC.get(int(status), CdbsError)
+    return exc_cls(f"combolite-serve C ABI error: status={int(status)}")
+
+
+def _validate_bytes(name: str, value: object) -> bytes:
+    """Return ``value`` if it is ``bytes``; otherwise raise ``TypeError``.
+
+    The FFI boundary accepts only ``bytes`` for keys and values; a wrong Python
+    type is rejected here, before crossing, as a clean ``TypeError``.
+    """
+    if not isinstance(value, bytes):
+        raise TypeError(f"{name} must be bytes, not {type(value).__name__}")
+    return value
+
+
+class Store:
+    """A synchronous KV store bound to the combolite-serve C ABI.
+
+    Open with :meth:`open` (also usable as a context manager). Keys and values
+    are ``bytes``. Not thread-safe: one ``Store`` per thread (the async/shared
+    model is a later slice).
+    """
+
+    __slots__ = ("_s",)
+
+    def __init__(self, handle: Any) -> None:
+        """Wrap an already-opened opaque handle. Use :meth:`open` instead."""
+        self._s = handle
+
+    @classmethod
+    def open(cls, path: str, namespace: str) -> Store:
+        """Open (creating if absent) a store at ``path`` under ``namespace``.
+
+        ``path`` is a filesystem base path whose parent directory must exist;
+        ``namespace`` is an (unauthenticated, B0b) label naming the core
+        document pool. Raises a typed :mod:`combolite_serve.errors` exception on
+        failure.
+        """
+        if not isinstance(path, str):
+            raise TypeError(f"path must be str, not {type(path).__name__}")
+        if not isinstance(namespace, str):
+            raise TypeError(f"namespace must be str, not {type(namespace).__name__}")
+        out = ffi.new("cdbs_store **")
+        status = lib.cdbs_store_open(out, path.encode("utf-8"), namespace.encode("utf-8"))
+        if int(status) != int(lib.CDBS_OK):
+            raise _status_to_exc(status)
+        return cls(out[0])
+
+    def _check_open(self) -> Any:
+        """Return the live handle or raise :class:`StoreClosed` (fail-closed)."""
+        handle = self._s
+        if handle is None:
+            raise StoreClosed("operation on a closed Store")
+        return handle
+
+    def put(self, key: bytes, value: bytes) -> None:
+        """Store ``value`` under ``key`` (upsert; a second put replaces).
+
+        Both must be ``bytes`` within the ABI bounds; a wrong type raises
+        ``TypeError`` and an out-of-bounds length raises a typed
+        :mod:`combolite_serve.errors` exception -- all before crossing the FFI.
+        """
+        handle = self._check_open()
+        key = _validate_bytes("key", key)
+        value = _validate_bytes("value", value)
+        if len(key) == 0:
+            raise InvalidArg("key must be non-empty")
+        if len(key) > int(lib.CDBS_MAX_KEY_LEN):
+            raise TooLarge(f"key length {len(key)} exceeds bound {int(lib.CDBS_MAX_KEY_LEN)}")
+        if len(value) > int(lib.CDBS_MAX_VAL_LEN):
+            raise TooLarge(f"value length {len(value)} exceeds bound {int(lib.CDBS_MAX_VAL_LEN)}")
+        status = lib.cdbs_kv_put(handle, key, len(key), value, len(value))
+        if int(status) != int(lib.CDBS_OK):
+            raise _status_to_exc(status)
+
+    def get(self, key: bytes) -> bytes | None:
+        """Return the value stored under ``key``, or ``None`` if absent.
+
+        Uses a caller-owned buffer; on ``CDBS_E_BUFFER_TOO_SMALL`` it re-calls
+        once with exactly the needed length (a single bounded grow-and-retry).
+        A wrong-typed or out-of-bounds key raises a typed exception.
+        """
+        handle = self._check_open()
+        key = _validate_bytes("key", key)
+        if len(key) == 0:
+            raise InvalidArg("key must be non-empty")
+        if len(key) > int(lib.CDBS_MAX_KEY_LEN):
+            raise TooLarge(f"key length {len(key)} exceeds bound {int(lib.CDBS_MAX_KEY_LEN)}")
+
+        out_len = ffi.new("size_t *")
+        cap = _INITIAL_GET_CAP
+        buf = ffi.new("uint8_t[]", cap)
+        status = lib.cdbs_kv_get(handle, key, len(key), buf, cap, out_len)
+
+        if int(status) == int(lib.CDBS_E_BUFFER_TOO_SMALL):
+            # *out_len holds the needed length; grow to exactly that and retry
+            # once. The ABI bounds cap, so this cannot loop unboundedly.
+            cap = int(out_len[0])
+            buf = ffi.new("uint8_t[]", cap)
+            status = lib.cdbs_kv_get(handle, key, len(key), buf, cap, out_len)
+
+        if int(status) == int(lib.CDBS_OK):
+            return self._materialize(buf, int(out_len[0]))
+        if int(status) == int(lib.CDBS_E_NOT_FOUND):
+            return None
+        raise _status_to_exc(status)
+
+    @staticmethod
+    def _materialize(buf: Any, length: int) -> bytes:
+        """Copy ``length`` bytes out of the caller buffer into a Python ``bytes``.
+
+        Honors a red->green chaos lever (``CDBS_PY_CHAOS``): when set, flips the
+        first returned byte so the byte-exact round-trip assertion is proven
+        load-bearing. The pinned C ABI is never touched by this test-only lever.
+        """
+        data = bytes(ffi.buffer(buf, length))
+        if os.environ.get("CDBS_PY_CHAOS") and data:
+            data = bytes([data[0] ^ 0xFF]) + data[1:]
+        return data
+
+    def close(self) -> None:
+        """Close the store, releasing the handle exactly once (idempotent)."""
+        handle = self._s
+        if handle is not None:
+            self._s = None
+            lib.cdbs_store_close(handle)
+
+    def __enter__(self) -> Store:
+        """Enter a context-managed store (returns ``self``)."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close the store on context exit."""
+        self.close()
