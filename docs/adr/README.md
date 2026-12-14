@@ -20,7 +20,8 @@ New contributors read the log in order. Status is `Proposed` → `Accepted` →
 | [0009](0009-async-python-binding-datastoreport.md) | Async Python binding — DataStorePort (C ABI port + cffi/ctypes adapter) | Proposed | 2026-12-13 |
 | [0010](0010-b0a-c-abi-kv-port.md) | B0a — C ABI (port) for KV over core `cdb_doc` | Proposed | 2026-12-14 |
 | [0011](0011-b0a-bounded-arithmetic-and-raii.md) | B0a — bounded arithmetic (CWE-190) & owner-bound allocation (RAII) at the C ABI | Proposed | 2026-12-14 |
+| [0012](0012-b0b-cffi-adapter.md) | B0b — cffi API-mode Python adapter over the C ABI | Proposed | 2026-12-14 |
 
 > Note: ADRs 0006–0009 are merged on `main`; this B0a branch was cut before them and carries only
 > 0001–0005 locally plus the B0a records 0010–0011 — the index lists the canonical `main` sequence
-> these rows merge into.
+> these rows merge into. The B0b record (0012) adds the Python cffi adapter over that merged port.

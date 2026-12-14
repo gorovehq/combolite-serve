@@ -23,6 +23,37 @@ pointer leaks), caller-owned buffers, typed `cdbs_status`, fail-closed and
 bounded (CWE-190 guarded), leak-free. The cffi Python adapter that binds it is
 B0b. Design: `docs/design/b0a-c-abi-kv-port.md`; ADR-0010/0011.
 
+### `combolite_serve` — the Python cffi adapter (slice B0b)
+
+`python/combolite_serve/` is a thin, **synchronous** Python package binding the
+`cdbs_abi` C ABI via **cffi (API mode)** — a compiled `_cdbs` extension linked
+against the merged shared library (ADR-0012). It exposes a typed `Store`
+(`open` / `put` / `get` / `close`, `bytes` keys and values, context-manager
+usable) that maps every `cdbs_status` to a precise typed outcome: a value,
+`None` (not found), or a typed exception (`CdbsError` and its subclasses
+`InvalidArg` / `NoMem` / `TooLarge` / `Shutdown` / `Again` / `StoreClosed`). The
+opaque handle is never dereferenced in Python; inputs are validated/bounded
+before crossing the FFI. The asyncio bridge is a later slice (B4).
+
+Build + test it (a fresh clone must init the submodule and build the C library
+first, so the extension can link):
+
+```bash
+# 1. core submodule + the C ABI shared library (libcdbs_abi.so)
+git submodule update --init --recursive
+cmake -S . -B build && cmake --build build --target cdbs_abi
+
+# 2. the Python adapter (cffi API-mode extension) + its hermetic pytest
+python -m venv .venv && . .venv/bin/activate
+pip install -e "python/[test]"      # compiles combolite_serve._cdbs
+CDBS_BUILD_DIR="$PWD/build" ./python/run-pytest.sh
+```
+
+`run-pytest.sh` is the single Python gate entrypoint (build the extension, run
+`pytest python/`), kept **separate** from the C `ctest`. `CDBS_BUILD_DIR`
+locates `libcdbs_abi.so` (default `<repo>/build`). cffi and pytest are pinned
+(supply chain).
+
 ## Tenets (mandatory)
 
 Efficiency · Speed · Security — see `CLAUDE.md`. No external deps beyond the C

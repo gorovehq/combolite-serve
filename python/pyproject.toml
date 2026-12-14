@@ -1,0 +1,64 @@
+[build-system]
+# cffi + setuptools pinned exact (supply chain). cffi is also the runtime dep.
+requires = ["setuptools==75.8.0", "cffi==1.17.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "combolite-serve"
+version = "0.0.0"
+description = "cffi Python adapter (B0b) over the combolite-serve C ABI (KV, sync)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["cffi==1.17.1"]
+
+[project.optional-dependencies]
+test = ["pytest==8.3.4", "pytest-cov==6.0.0"]
+
+[tool.setuptools]
+packages = ["combolite_serve"]
+
+[tool.setuptools.package-data]
+combolite_serve = ["py.typed"]
+
+# The cffi API-mode extension is registered via ``cffi_modules`` in setup.py
+# (the documented cffi + setuptools hook); `pip install -e python/` compiles it,
+# linking the merged `cdbs_abi` shared library (see _build.py / README).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=combolite_serve --cov-branch --cov-report=term-missing --cov-fail-under=90"
+
+[tool.coverage.run]
+branch = true
+source = ["combolite_serve"]
+omit = ["combolite_serve/_build.py"]
+
+[tool.coverage.report]
+exclude_lines = ["pragma: no cover", "if __name__ == .__main__.:"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP", "D", "PL", "C4", "SIM", "RUF"]
+ignore = ["D203", "D213"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["PLR2004", "D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["combolite_serve"]
+
+[[tool.mypy.overrides]]
+module = ["cffi", "combolite_serve._cdbs", "setuptools"]
+ignore_missing_imports = true
+
+[tool.bandit]
+exclude_dirs = ["tests"]

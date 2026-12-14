@@ -4,3 +4,17 @@
 *.a
 compile_commands.json
 .cache/
+
+# Python adapter (B0b) — generated/ephemeral artifacts; never commit.
+.venv/
+__pycache__/
+*.so
+*.pyc
+/python/combolite_serve/_cdbs.c
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
