@@ -1,0 +1,20 @@
+# Architecture Decision Records — combolite-serve
+
+Module-local ADRs for the async/multithreaded serving layer above combolite-core. The
+founding design is `combolite-core/docs/adr/0010-async-multithreaded-serving-layer.md`;
+decisions local to this module live here as `000N-*.md` (ADR-0001).
+
+New contributors read the log in order. Status is `Proposed` → `Accepted` →
+(`Superseded by 000M`).
+
+| # | Title | Status | Date |
+|---|---|---|---|
+| [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted | 2026-12-01 |
+| [0002](0002-sv2-completion-handle-ownership.md) | SV2 completion handle & ownership | Proposed | 2026-12-13 |
+| [0003](0003-sv2-future-fsm.md) | SV2 future finite-state machine | Proposed | 2026-12-13 |
+| [0004](0004-sv2-async-model.md) | SV2 async model — the serving API never blocks the caller | Proposed | 2026-12-13 |
+| [0005](0005-sv2-shutdown-async-semantics.md) | SV2 shutdown async semantics | Proposed | 2026-12-13 |
+| [0006](0006-combolite-core-pinned-submodule.md) | combolite-core is a commit-pinned git submodule | Accepted | 2026-12-13 |
+| [0007](0007-cmake-core-concurrent-coupling.md) | CMake coupling to core's concurrent profile (scoped flags, propagated sanitizer) | Accepted | 2026-12-13 |
+| [0008](0008-core-link-smoke-test.md) | core↔serve coupling smoke test (host env round-trip + red→green lever) | Accepted | 2026-12-13 |
+| [0009](0009-async-python-binding-datastoreport.md) | Async Python binding — DataStorePort (C ABI port + cffi/ctypes adapter) | Proposed | 2026-12-13 |
