@@ -341,6 +341,69 @@ static void test_partial_open_failure_no_leak(void)
     check(s == NULL, "oversize-namespace failure leaves *out NULL");
 }
 
+/* ABI 0.2 scan support (#10): count + key_at enumerate the stored keys. */
+static void test_scan_count_and_key_at(void)
+{
+    char dir[256];
+    char base[256];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    size_t count = 123u;
+    uint8_t k0[] = {'a', 'l', 'p', 'h', 'a'};
+    uint8_t k1[] = {'b', 'e', 't', 'a'};
+    uint8_t k2[] = {'g'};
+    uint8_t v[] = {0x01};
+    uint8_t buf[CDBS_MAX_KEY_LEN];
+    size_t klen = 0;
+    size_t i;
+    int seen0 = 0, seen1 = 0, seen2 = 0;
+
+    check(cdbs_kv_count(s, &count) == CDBS_OK && count == 0u, "fresh store count is 0");
+
+    check(cdbs_kv_put(s, k0, sizeof k0, v, sizeof v) == CDBS_OK, "put k0");
+    check(cdbs_kv_put(s, k1, sizeof k1, v, sizeof v) == CDBS_OK, "put k1");
+    check(cdbs_kv_put(s, k2, sizeof k2, v, sizeof v) == CDBS_OK, "put k2");
+
+    check(cdbs_kv_count(s, &count) == CDBS_OK && count == 3u, "count is 3 after 3 distinct puts");
+
+    /* Enumeration yields exactly the three keys (internal order -> match the set). */
+    for (i = 0; i < 3u; i++) {
+        check(cdbs_kv_key_at(s, i, buf, sizeof buf, &klen) == CDBS_OK, "key_at in range OK");
+        if (klen == sizeof k0 && memcmp(buf, k0, klen) == 0)
+            seen0 = 1;
+        else if (klen == sizeof k1 && memcmp(buf, k1, klen) == 0)
+            seen1 = 1;
+        else if (klen == sizeof k2 && memcmp(buf, k2, klen) == 0)
+            seen2 = 1;
+    }
+    check(seen0 && seen1 && seen2, "enumeration yields all three keys");
+
+    /* A re-put of an existing key is an upsert, not a new slot: count is unchanged. */
+    check(cdbs_kv_put(s, k0, sizeof k0, v, sizeof v) == CDBS_OK, "re-put k0 (upsert)");
+    check(cdbs_kv_count(s, &count) == CDBS_OK && count == 3u, "upsert keeps count at 3");
+
+    /* i >= count is NOT_FOUND with out_klen zeroed. */
+    klen = 7u;
+    check(cdbs_kv_key_at(s, 3u, buf, sizeof buf, &klen) == CDBS_E_NOT_FOUND && klen == 0u,
+          "key_at past the end is NOT_FOUND, out_klen 0");
+
+    /* Slot 0 is the first-put key (append order), 5 bytes: a 1-cap read is too small and
+     * reports the needed length, writing nothing; a 0-cap NULL-buf size probe behaves the same. */
+    check(cdbs_kv_key_at(s, 0u, buf, 1u, &klen) == CDBS_E_BUFFER_TOO_SMALL && klen == sizeof k0,
+          "key_at buffer-too-small reports needed length");
+    check(cdbs_kv_key_at(s, 0u, NULL, 0u, &klen) == CDBS_E_BUFFER_TOO_SMALL && klen == sizeof k0,
+          "key_at 0-cap probe returns needed length");
+
+    /* NULL/misuse args are rejected (fail-closed). */
+    check(cdbs_kv_count(s, NULL) == CDBS_E_INVALID_ARG, "count NULL out_count rejected");
+    check(cdbs_kv_count(NULL, &count) == CDBS_E_INVALID_ARG, "count NULL store rejected");
+    check(cdbs_kv_key_at(s, 0u, buf, sizeof buf, NULL) == CDBS_E_INVALID_ARG,
+          "key_at NULL out_klen rejected");
+    check(cdbs_kv_key_at(s, 0u, NULL, 4u, &klen) == CDBS_E_INVALID_ARG,
+          "key_at NULL buf with nonzero cap rejected");
+
+    cdbs_store_close(s);
+}
+
 int main(void)
 {
     printf("test_abi: ABI version %u.%u\n", CDBS_ABI_VERSION_MAJOR, CDBS_ABI_VERSION_MINOR);
@@ -354,6 +417,7 @@ int main(void)
     test_oversize_length_rejected();
     test_overflow_probes_rejected();
     test_get_buffer_too_small();
+    test_scan_count_and_key_at();
     test_partial_open_failure_no_leak();
 
     if (g_failures != 0) {

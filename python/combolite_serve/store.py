@@ -159,6 +159,33 @@ class Store:
             return None
         raise _status_to_exc(status)
 
+    def keys(self) -> list[bytes]:
+        """Return every key currently stored (the enumeration primitive, ABI 0.2 / #10).
+
+        Walks ``cdbs_kv_count`` + ``cdbs_kv_key_at`` over one reused buffer (keys are bounded by
+        ``CDBS_MAX_KEY_LEN``, so no grow-and-retry is needed). The result is a **snapshot**:
+        consistent only while the handle is not mutated concurrently (a concurrent put/delete shifts
+        the enumeration) — the jev-storage ``DocStorePort.query`` path serializes the handle. Order
+        is the store's internal order (unspecified); callers filter/sort.
+        """
+        handle = self._check_open()
+        out_count = ffi.new("size_t *")
+        status = lib.cdbs_kv_count(handle, out_count)
+        if int(status) != int(lib.CDBS_OK):
+            raise _status_to_exc(status)
+        out: list[bytes] = []
+        out_klen = ffi.new("size_t *")
+        cap = int(lib.CDBS_MAX_KEY_LEN)
+        buf = ffi.new("uint8_t[]", cap)
+        for i in range(int(out_count[0])):
+            st = lib.cdbs_kv_key_at(handle, i, buf, cap, out_klen)
+            if int(st) == int(lib.CDBS_E_NOT_FOUND):
+                break  # the store shrank under us (concurrent delete): stop at the snapshot edge
+            if int(st) != int(lib.CDBS_OK):
+                raise _status_to_exc(st)
+            out.append(bytes(ffi.buffer(buf, int(out_klen[0]))))
+        return out
+
     @staticmethod
     def _materialize(buf: Any, length: int) -> bytes:
         """Copy ``length`` bytes out of the caller buffer into a Python ``bytes``.

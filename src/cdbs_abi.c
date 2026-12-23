@@ -484,6 +484,37 @@ cdbs_status cdbs_kv_get(cdbs_store *s, const uint8_t *key, size_t klen, uint8_t 
     return CDBS_OK;
 }
 
+cdbs_status cdbs_kv_count(const cdbs_store *s, size_t *out_count)
+{
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || out_count == NULL)
+        return CDBS_E_INVALID_ARG;
+    *out_count = s->index_count;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_kv_key_at(const cdbs_store *s, size_t i, uint8_t *buf, size_t cap, size_t *out_klen)
+{
+    size_t need;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || out_klen == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (buf == NULL && cap != 0) /* a NULL buffer is only valid as a 0-cap size probe */
+        return CDBS_E_INVALID_ARG;
+
+    *out_klen = 0;
+    if (i >= s->index_count)
+        return CDBS_E_NOT_FOUND;
+
+    need = s->index[i].klen;
+    *out_klen = need;
+    if (need > cap)
+        return CDBS_E_BUFFER_TOO_SMALL; /* nothing written past cap */
+
+    if (need > 0)
+        memcpy(buf, s->index[i].key, need);
+    return CDBS_OK;
+}
+
 cdbs_status cdbs_store_close(cdbs_store *s)
 {
     if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE)
