@@ -245,3 +245,37 @@ def test_keys_on_closed_store_raises(store: Store) -> None:
     store.close()
     with pytest.raises(StoreClosed):
         store.keys()
+
+
+def test_delete_existing_returns_true_and_removes(store: Store) -> None:
+    """delete() of a present key returns True, and the key is then gone from get + keys."""
+    store.put(b"k", b"v")
+    assert store.delete(b"k") is True
+    assert store.get(b"k") is None
+    assert store.keys() == []
+
+
+def test_delete_absent_is_idempotent_false(store: Store) -> None:
+    """delete() of an absent key returns False (NOT_FOUND mapped to a safe no-op)."""
+    assert store.delete(b"never") is False
+    store.put(b"k", b"v")
+    assert store.delete(b"k") is True
+    assert store.delete(b"k") is False  # second delete: already absent
+
+
+def test_delete_keeps_other_keys(store: Store) -> None:
+    """Deleting one key leaves the others readable (the in-handle index shift is correct)."""
+    store.put(b"a", b"1")
+    store.put(b"b", b"2")
+    store.put(b"c", b"3")
+    assert store.delete(b"b") is True
+    assert sorted(store.keys()) == [b"a", b"c"]
+    assert store.get(b"a") == b"1"
+    assert store.get(b"c") == b"3"
+
+
+def test_delete_on_closed_store_raises(store: Store) -> None:
+    """delete() on a closed handle fails closed (StoreClosed)."""
+    store.close()
+    with pytest.raises(StoreClosed):
+        store.delete(b"k")
