@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 3u
+#define CDBS_ABI_VERSION_MINOR 4u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -151,6 +151,22 @@ cdbs_status cdbs_kv_key_at(const cdbs_store *s, size_t i, uint8_t *buf, size_t c
  * delete treats NOT_FOUND as "already absent" (the Python Store.delete does).
  * Added in ABI 0.3 (gorovehq/combolite-serve#10). */
 cdbs_status cdbs_kv_del(cdbs_store *s, const uint8_t *key, size_t klen);
+
+/* Atomic compare-and-swap -- the no-lost-update primitive. Replaces the value
+ * stored under `key` with `new_val` (nlen bytes) ONLY if the current value equals
+ * `expected` (elen bytes) byte-for-byte; the read-compare-replace is one
+ * uninterruptible call so two writers cannot clobber each other. Returns:
+ *   CDBS_OK              current == expected; replaced with new_val.
+ *   CDBS_E_INVALID_ARG   s / key / expected / new_val NULL, or klen == 0.
+ *   CDBS_E_TOO_LARGE     klen > CDBS_MAX_KEY_LEN, or elen/nlen > CDBS_MAX_VAL_LEN.
+ *   CDBS_E_NOT_FOUND     no value is stored under key (nothing swapped).
+ *   CDBS_E_AGAIN         current != expected -- the caller lost the race; it
+ *                        should re-read and retry (nothing swapped).
+ *   CDBS_E_NOMEM         a core read/encode/commit failed (nothing committed).
+ * A zero-length expected (elen == 0, non-NULL) matches a stored empty value.
+ * Added in ABI 0.4 (gorovehq/combolite-serve#10). */
+cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const uint8_t *expected,
+                        size_t elen, const uint8_t *new_val, size_t nlen);
 
 /* Closes `s`, releasing every owned resource exactly once. Returns CDBS_OK on a
  * live handle. CDBS_E_INVALID_ARG on NULL (the guarded misuse path): after a

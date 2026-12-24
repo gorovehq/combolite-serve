@@ -446,6 +446,54 @@ static void test_delete_removes_key(void)
     cdbs_store_close(s);
 }
 
+/* ABI 0.4 CAS (#10): cdbs_kv_cas swaps only if the current value matches `expected`. */
+static void test_cas_atomic_swap(void)
+{
+    char dir[256];
+    char base[256];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    uint8_t k[] = {'c', 'a', 's'};
+    uint8_t v1[] = {0x11, 0x22};
+    uint8_t v2[] = {0x33};
+    uint8_t v3[] = {0x44, 0x55, 0x66};
+    uint8_t buf[CDBS_MAX_VAL_LEN];
+    size_t out_len = 0;
+
+    check(cdbs_kv_put(s, k, sizeof k, v1, sizeof v1) == CDBS_OK, "put v1");
+
+    /* a matching CAS swaps (RED under CDBS_ABI_CHAOS). */
+    check(cdbs_kv_cas(s, k, sizeof k, v1, sizeof v1, v2, sizeof v2) == CDBS_OK, "cas v1->v2 OK");
+    check(cdbs_kv_get(s, k, sizeof k, buf, sizeof buf, &out_len) == CDBS_OK &&
+              out_len == sizeof v2 && buf[0] == v2[0],
+          "value is v2 after a successful cas (RED under CDBS_ABI_CHAOS)");
+
+    /* a stale `expected` loses the race: E_AGAIN, value unchanged. */
+    check(cdbs_kv_cas(s, k, sizeof k, v1, sizeof v1, v3, sizeof v3) == CDBS_E_AGAIN,
+          "cas with a stale expected is E_AGAIN");
+    check(cdbs_kv_get(s, k, sizeof k, buf, sizeof buf, &out_len) == CDBS_OK && out_len == sizeof v2,
+          "value is still v2 after a lost cas");
+
+    /* cas on an absent key is NOT_FOUND. */
+    check(cdbs_kv_cas(s, (const uint8_t *)"no", 2u, v1, sizeof v1, v2, sizeof v2) ==
+              CDBS_E_NOT_FOUND,
+          "cas on an absent key is NOT_FOUND");
+
+    /* misuse is fail-closed. */
+    check(cdbs_kv_cas(NULL, k, sizeof k, v1, sizeof v1, v2, sizeof v2) == CDBS_E_INVALID_ARG,
+          "cas NULL store rejected");
+    check(cdbs_kv_cas(s, k, sizeof k, NULL, 0u, v2, sizeof v2) == CDBS_E_INVALID_ARG,
+          "cas NULL expected rejected");
+    check(cdbs_kv_cas(s, k, sizeof k, v1, sizeof v1, NULL, 0u) == CDBS_E_INVALID_ARG,
+          "cas NULL new_val rejected");
+    check(cdbs_kv_cas(s, k, 0u, v1, sizeof v1, v2, sizeof v2) == CDBS_E_INVALID_ARG,
+          "cas zero-length key rejected");
+    check(cdbs_kv_cas(s, k, sizeof k, v1, (size_t)CDBS_MAX_VAL_LEN + 1u, v2, sizeof v2) ==
+              CDBS_E_TOO_LARGE,
+          "cas oversize expected rejected before any read");
+
+    cdbs_store_close(s);
+}
+
 int main(void)
 {
     printf("test_abi: ABI version %u.%u\n", CDBS_ABI_VERSION_MAJOR, CDBS_ABI_VERSION_MINOR);
@@ -461,6 +509,7 @@ int main(void)
     test_get_buffer_too_small();
     test_scan_count_and_key_at();
     test_delete_removes_key();
+    test_cas_atomic_swap();
     test_partial_open_failure_no_leak();
 
     if (g_failures != 0) {
