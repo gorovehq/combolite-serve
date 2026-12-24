@@ -4,8 +4,10 @@
  * cdb_db); the pinned core is never modified (ADR-0006/0012). A KV value is
  * stored as a one-field core document object {1: binary(value)}; the key->entry
  * mapping (core documents are keyed by an allocated uint64_t entry, not by
- * bytes) is an in-handle bounded index. See ADR-0010 (ABI shape) and ADR-0011
- * (bounded arithmetic / owner-bound RAII) for the why.
+ * bytes) is an in-handle bounded index. The KV key is also persisted as each
+ * document's summary, so the index is rebuilt from disk on reopen
+ * (store_rehydrate_index, issue #14) -- a store survives close/reopen. See
+ * ADR-0010 (ABI shape) and ADR-0011 (bounded arithmetic / owner-bound RAII).
  *
  * Discipline (ADR-0011):
  *   - CWE-190: every untrusted length is bounded against a CDBS_MAX_* constant
@@ -233,6 +235,64 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
 }
 
 /* Opens the core db at `path` and finds-or-creates the document pool `ns`. */
+/* Rebuilds the in-handle key index from the store's persisted documents on open
+ * (issue #14). Each live document carries its KV key as its summary; walking the
+ * committed live entries in entry order and reading each summary restores the
+ * key->entry mapping that put/cas/del maintain on a live handle, so a store
+ * written, closed and reopened reads back its committed data instead of empty.
+ *
+ * Fail-closed: a core read error aborts the open (the handle is torn down); a
+ * store holding more keys than the in-handle cap is CDBS_E_NOMEM rather than a
+ * silently truncated index. Runs outside any transaction, over committed state.
+ * The chaos lever (CDBS_ABI_CHAOS) skips the rebuild so the reopen regression
+ * goes RED, proving the gate bites. */
+static cdbs_status store_rehydrate_index(cdbs_store *s)
+{
+    uint64_t after = 0u;
+    uint8_t keybuf[CDBS_MAX_KEY_LEN];
+
+#ifdef CDBS_ABI_CHAOS
+    return CDBS_OK; /* red->green: no rehydrate -> reopened handle reads empty */
+#endif
+
+    for (;;) {
+        cdb_status st;
+        uint64_t entry = 0u;
+        int done = 0;
+        size_t klen = 0u;
+        size_t blen = 0u;
+        uint8_t *key_copy;
+
+        st = cdb_doc_next_live(&s->db, s->store_id, after, &entry, &done);
+        if (st != CDB_OK)
+            return map_core_status(st);
+        if (done)
+            break;
+
+        /* The body is discarded (reads go through cdb_doc_get later); we need only
+         * the summary, which holds the KV key. A key longer than the buffer is a
+         * corrupt/foreign store -> CDB_E_BUFFER_TOO_SMALL -> fail closed. */
+        st = cdb_doc_get(&s->db, s->store_id, entry, 0u, s->dec_buf, s->dec_cap, &blen,
+                         (char *)keybuf, sizeof keybuf, &klen, NULL);
+        if (st != CDB_OK)
+            return map_core_status(st);
+
+        if (s->index_count >= CDBS_MAX_KEYS)
+            return CDBS_E_NOMEM; /* fail-closed: never a truncated index */
+        key_copy = malloc(klen != 0u ? klen : 1u);
+        if (key_copy == NULL)
+            return CDBS_E_NOMEM;
+        memcpy(key_copy, keybuf, klen);
+        s->index[s->index_count].key = key_copy;
+        s->index[s->index_count].klen = klen;
+        s->index[s->index_count].entry = entry;
+        s->index_count++;
+
+        after = entry;
+    }
+    return CDBS_OK;
+}
+
 static cdbs_status store_open_core(cdbs_store *s, const char *path)
 {
     cdb_header h;
@@ -262,7 +322,11 @@ static cdbs_status store_open_core(cdbs_store *s, const char *path)
             return CDBS_E_NOMEM;
     }
     s->store_id = id;
-    return CDBS_OK;
+
+    /* Reopen durability (issue #14): rebuild the in-handle key index from the
+     * persisted documents, so previously-committed data is visible. A fresh store
+     * (just created) has no live entries, so this is a no-op there. */
+    return store_rehydrate_index(s);
 }
 
 cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *namespace)
@@ -346,9 +410,17 @@ static cdbs_status encode_value(cdbs_store *s, const uint8_t *val, size_t vlen, 
 
 /* Commits a document write (insert or replace) inside its own transaction.
  * For a new key, `entry_in` is ignored and the fresh entry is returned via
- * *entry_out; for an existing key, replaces entry_in. */
-static cdbs_status commit_doc(cdbs_store *s, int is_new, uint64_t entry_in, const uint8_t *body,
-                             size_t body_len, uint64_t *entry_out)
+ * *entry_out; for an existing key, replaces entry_in.
+ *
+ * On insert the KV key is stored as the document's SUMMARY (metadata), so the
+ * key->entry mapping survives on disk and store_rehydrate_index() can rebuild
+ * the in-handle index on reopen (issue #14). The summary is binary-safe (an
+ * explicit length, not NUL-terminated) and a key is bounded by CDBS_MAX_KEY_LEN,
+ * so it always fits the revision page. A replace passes no summary, which keeps
+ * the original key (cdb_doc_replace semantics). */
+static cdbs_status commit_doc(cdbs_store *s, int is_new, uint64_t entry_in, const char *key_summary,
+                             size_t key_summary_len, const uint8_t *body, size_t body_len,
+                             uint64_t *entry_out)
 {
     cdb_status st;
     uint64_t entry = entry_in;
@@ -358,7 +430,8 @@ static cdbs_status commit_doc(cdbs_store *s, int is_new, uint64_t entry_in, cons
         return CDBS_E_NOMEM;
 
     if (is_new)
-        st = cdb_doc_insert(&s->db, s->store_id, NULL, 0, body, body_len, &entry);
+        st = cdb_doc_insert(&s->db, s->store_id, key_summary, key_summary_len, body, body_len,
+                            &entry);
     else
         st = cdb_doc_replace(&s->db, s->store_id, entry_in, NULL, 0, body, body_len);
 
@@ -416,7 +489,8 @@ cdbs_status cdbs_kv_put(cdbs_store *s, const uint8_t *key, size_t klen, const ui
         return rc;
     }
 
-    rc = commit_doc(s, !found, found ? s->index[pos].entry : 0u, s->enc_buf, body_len, &entry);
+    rc = commit_doc(s, !found, found ? s->index[pos].entry : 0u, (const char *)key, klen,
+                    s->enc_buf, body_len, &entry);
     if (rc != CDBS_OK) {
         free(key_copy);
         return rc;
@@ -609,7 +683,10 @@ cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const ui
     rc = encode_value(s, new_val, nlen, &body_len);
     if (rc != CDBS_OK)
         return rc;
-    return commit_doc(s, 0, s->index[pos].entry, s->enc_buf, body_len, NULL);
+    /* cas only ever replaces an existing key; the summary arg is ignored on a
+     * replace (the stored key is kept), passed here only for call-site uniformity. */
+    return commit_doc(s, 0, s->index[pos].entry, (const char *)key, klen, s->enc_buf, body_len,
+                      NULL);
 }
 
 cdbs_status cdbs_store_close(cdbs_store *s)

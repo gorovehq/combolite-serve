@@ -494,6 +494,63 @@ static void test_cas_atomic_swap(void)
     cdbs_store_close(s);
 }
 
+/* Issue #14: a store written, closed and reopened at the same path+namespace
+ * must read back its committed data. The in-handle key index is rebuilt from the
+ * persisted document summaries on open; before the fix (or under CDBS_ABI_CHAOS,
+ * which skips the rebuild) the reopened handle reads empty -> these checks RED. */
+static void test_reopen_persists_index(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    const uint8_t k1[] = {'k', '1'};
+    const uint8_t k2[] = {'k', '2'};
+    const uint8_t v1[] = {0x00, 0xDE, 0xAD, 0xBE, 0xEF};
+    const uint8_t v2[] = {0x11, 0x22};
+    const uint8_t v3[] = {0x55, 0x66, 0x77};
+    cdbs_store *s2 = NULL;
+    cdbs_store *s3 = NULL;
+    uint8_t buf[64];
+    size_t out_len = 0;
+    size_t count = 0;
+
+    check(cdbs_kv_put(s, k1, sizeof k1, v1, sizeof v1) == CDBS_OK, "reopen: put k1 OK");
+    check(cdbs_kv_put(s, k2, sizeof k2, v2, sizeof v2) == CDBS_OK, "reopen: put k2 OK");
+    check(cdbs_store_close(s) == CDBS_OK, "reopen: close after writes OK");
+
+    /* Reopen the SAME path + namespace in a fresh handle. */
+    check(cdbs_store_open(&s2, base, "tenant_a") == CDBS_OK && s2 != NULL, "reopen: open OK");
+
+    check(cdbs_kv_count(s2, &count) == CDBS_OK && count == 2u,
+          "reopen: index rehydrated to 2 keys (RED without rehydrate)");
+
+    memset(buf, 0xAA, sizeof buf);
+    check(cdbs_kv_get(s2, k1, sizeof k1, buf, sizeof buf, &out_len) == CDBS_OK,
+          "reopen: get k1 OK (RED without rehydrate)");
+    check(out_len == sizeof v1 && memcmp(buf, v1, sizeof v1) == 0, "reopen: k1 value byte-exact");
+
+    memset(buf, 0xAA, sizeof buf);
+    check(cdbs_kv_get(s2, k2, sizeof k2, buf, sizeof buf, &out_len) == CDBS_OK,
+          "reopen: get k2 OK");
+    check(out_len == sizeof v2 && memcmp(buf, v2, sizeof v2) == 0, "reopen: k2 value byte-exact");
+
+    /* A write on the reopened handle updates the rehydrated entry (not a stray
+     * duplicate): replace k1, reopen again, and confirm the new value + count. */
+    check(cdbs_kv_put(s2, k1, sizeof k1, v3, sizeof v3) == CDBS_OK, "reopen: replace k1 OK");
+    check(cdbs_store_close(s2) == CDBS_OK, "reopen: close second handle OK");
+
+    check(cdbs_store_open(&s3, base, "tenant_a") == CDBS_OK && s3 != NULL, "reopen: third open OK");
+    check(cdbs_kv_count(s3, &count) == CDBS_OK && count == 2u,
+          "reopen: still 2 keys after replace (no duplicate entry)");
+    memset(buf, 0xAA, sizeof buf);
+    check(cdbs_kv_get(s3, k1, sizeof k1, buf, sizeof buf, &out_len) == CDBS_OK,
+          "reopen: get replaced k1 OK");
+    check(out_len == sizeof v3 && memcmp(buf, v3, sizeof v3) == 0,
+          "reopen: k1 holds the replaced value");
+    cdbs_store_close(s3);
+    rmtree(dir);
+}
+
 int main(void)
 {
     printf("test_abi: ABI version %u.%u\n", CDBS_ABI_VERSION_MAJOR, CDBS_ABI_VERSION_MINOR);
@@ -510,6 +567,7 @@ int main(void)
     test_scan_count_and_key_at();
     test_delete_removes_key();
     test_cas_atomic_swap();
+    test_reopen_persists_index();
     test_partial_open_failure_no_leak();
 
     if (g_failures != 0) {
