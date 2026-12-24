@@ -159,6 +159,26 @@ class Store:
             return None
         raise _status_to_exc(status)
 
+    def delete(self, key: bytes) -> bool:
+        """Delete ``key``; True if it existed, False if already absent (ABI 0.3 / #10).
+
+        Maps the ABI ``CDBS_E_NOT_FOUND`` to ``False`` so a repeated delete is a safe no-op -- the
+        idempotent ``DocStorePort.delete`` contract. A wrong-typed or out-of-bounds key raises a
+        typed :mod:`combolite_serve.errors` exception before crossing the FFI.
+        """
+        handle = self._check_open()
+        key = _validate_bytes("key", key)
+        if len(key) == 0:
+            raise InvalidArg("key must be non-empty")
+        if len(key) > int(lib.CDBS_MAX_KEY_LEN):
+            raise TooLarge(f"key length {len(key)} exceeds bound {int(lib.CDBS_MAX_KEY_LEN)}")
+        status = lib.cdbs_kv_del(handle, key, len(key))
+        if int(status) == int(lib.CDBS_OK):
+            return True
+        if int(status) == int(lib.CDBS_E_NOT_FOUND):
+            return False
+        raise _status_to_exc(status)
+
     def keys(self) -> list[bytes]:
         """Return every key currently stored (the enumeration primitive, ABI 0.2 / #10).
 

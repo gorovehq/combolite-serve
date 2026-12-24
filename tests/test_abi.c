@@ -404,6 +404,48 @@ static void test_scan_count_and_key_at(void)
     cdbs_store_close(s);
 }
 
+/* ABI 0.3 delete (#10): cdbs_kv_del removes a key from core + the in-handle index. */
+static void test_delete_removes_key(void)
+{
+    char dir[256];
+    char base[256];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    uint8_t k0[] = {'a', 'l', 'p', 'h', 'a'};
+    uint8_t k1[] = {'b', 'e', 't', 'a'};
+    uint8_t v[] = {0x07};
+    uint8_t buf[CDBS_MAX_VAL_LEN];
+    size_t out_len = 0;
+    size_t count = 0;
+
+    check(cdbs_kv_put(s, k0, sizeof k0, v, sizeof v) == CDBS_OK, "put k0");
+    check(cdbs_kv_put(s, k1, sizeof k1, v, sizeof v) == CDBS_OK, "put k1");
+
+    /* delete k0: OK, then gone from get and count (RED under CDBS_ABI_CHAOS). */
+    check(cdbs_kv_del(s, k0, sizeof k0) == CDBS_OK, "del k0 OK");
+    check(cdbs_kv_get(s, k0, sizeof k0, buf, sizeof buf, &out_len) == CDBS_E_NOT_FOUND,
+          "k0 gone from get after del (RED under CDBS_ABI_CHAOS)");
+    check(cdbs_kv_count(s, &count) == CDBS_OK && count == 1u, "count drops to 1 after del");
+
+    /* the survivor is still readable (the tail shift kept it intact). */
+    check(cdbs_kv_get(s, k1, sizeof k1, buf, sizeof buf, &out_len) == CDBS_OK &&
+              out_len == sizeof v,
+          "survivor k1 still readable after deleting k0");
+
+    /* a second delete of the same key, and of a never-put key, is NOT_FOUND. */
+    check(cdbs_kv_del(s, k0, sizeof k0) == CDBS_E_NOT_FOUND, "re-del k0 is NOT_FOUND");
+    check(cdbs_kv_del(s, (const uint8_t *)"zzz", 3u) == CDBS_E_NOT_FOUND,
+          "del of an absent key is NOT_FOUND");
+
+    /* misuse is fail-closed. */
+    check(cdbs_kv_del(NULL, k1, sizeof k1) == CDBS_E_INVALID_ARG, "del NULL store rejected");
+    check(cdbs_kv_del(s, NULL, 3u) == CDBS_E_INVALID_ARG, "del NULL key rejected");
+    check(cdbs_kv_del(s, k1, 0u) == CDBS_E_INVALID_ARG, "del zero-length key rejected");
+    check(cdbs_kv_del(s, k1, (size_t)CDBS_MAX_KEY_LEN + 1u) == CDBS_E_TOO_LARGE,
+          "del oversize key rejected before any read");
+
+    cdbs_store_close(s);
+}
+
 int main(void)
 {
     printf("test_abi: ABI version %u.%u\n", CDBS_ABI_VERSION_MAJOR, CDBS_ABI_VERSION_MINOR);
@@ -418,6 +460,7 @@ int main(void)
     test_overflow_probes_rejected();
     test_get_buffer_too_small();
     test_scan_count_and_key_at();
+    test_delete_removes_key();
     test_partial_open_failure_no_leak();
 
     if (g_failures != 0) {

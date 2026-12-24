@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 2u
+#define CDBS_ABI_VERSION_MINOR 3u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -137,6 +137,20 @@ cdbs_status cdbs_kv_count(const cdbs_store *s, size_t *out_count);
  * (gorovehq/combolite-serve#10). */
 cdbs_status cdbs_kv_key_at(const cdbs_store *s, size_t i, uint8_t *buf, size_t cap,
                            size_t *out_klen);
+
+/* Deletes the value stored under `key` -- the DocStorePort delete primitive. The
+ * core delete + commit happen first; only on success is the in-handle key index
+ * updated (fail-closed: a core/commit failure leaves the key enumerable and
+ * readable). Returns:
+ *   CDBS_OK              deleted; the key no longer enumerates or gets.
+ *   CDBS_E_INVALID_ARG   s / key NULL, or klen == 0 (or a dead handle).
+ *   CDBS_E_TOO_LARGE     klen > CDBS_MAX_KEY_LEN (nothing deleted).
+ *   CDBS_E_NOT_FOUND     no value is stored under key (nothing deleted).
+ *   CDBS_E_NOMEM         a core transaction/commit failed (nothing committed).
+ * NOT_FOUND is reported faithfully at the ABI; a caller wanting an idempotent
+ * delete treats NOT_FOUND as "already absent" (the Python Store.delete does).
+ * Added in ABI 0.3 (gorovehq/combolite-serve#10). */
+cdbs_status cdbs_kv_del(cdbs_store *s, const uint8_t *key, size_t klen);
 
 /* Closes `s`, releasing every owned resource exactly once. Returns CDBS_OK on a
  * live handle. CDBS_E_INVALID_ARG on NULL (the guarded misuse path): after a

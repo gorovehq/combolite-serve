@@ -515,6 +515,51 @@ cdbs_status cdbs_kv_key_at(const cdbs_store *s, size_t i, uint8_t *buf, size_t c
     return CDBS_OK;
 }
 
+cdbs_status cdbs_kv_del(cdbs_store *s, const uint8_t *key, size_t klen)
+{
+    size_t pos = 0;
+    cdb_status st;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || key == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (klen == 0)
+        return CDBS_E_INVALID_ARG;
+    if (klen > CDBS_MAX_KEY_LEN) /* CWE-190: bound before any work */
+        return CDBS_E_TOO_LARGE;
+
+    if (!index_find(s, key, klen, &pos))
+        return CDBS_E_NOT_FOUND;
+
+#ifdef CDBS_ABI_CHAOS
+    /* red->green: skip the delete so the "gone after del" assertion goes RED. */
+    return CDBS_OK;
+#endif
+
+    st = cdb_tx_begin(&s->db, CDB_DURABILITY_DEFAULT);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+    st = cdb_doc_delete(&s->db, s->store_id, s->index[pos].entry);
+    if (st != CDB_OK) {
+        (void)cdb_tx_abort(&s->db);
+        return map_core_status(st);
+    }
+    st = cdb_tx_commit(&s->db);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+
+    /* Core delete committed: now drop the in-handle slot. Free its key copy and
+     * shift the tail down (preserves append order; count <= CDBS_MAX_KEYS). */
+    free(s->index[pos].key);
+    if (pos + 1u < s->index_count)
+        memmove(&s->index[pos], &s->index[pos + 1u],
+                (s->index_count - pos - 1u) * sizeof *s->index);
+    s->index_count--;
+    s->index[s->index_count].key = NULL;
+    s->index[s->index_count].klen = 0;
+    s->index[s->index_count].entry = 0;
+    return CDBS_OK;
+}
+
 cdbs_status cdbs_store_close(cdbs_store *s)
 {
     if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE)
