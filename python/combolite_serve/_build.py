@@ -62,6 +62,9 @@ ffibuilder.cdef(
     cdbs_status cdbs_kv_key_at(const cdbs_store *s, size_t i, uint8_t *buf,
                                size_t cap, size_t *out_klen);
     cdbs_status cdbs_kv_del(cdbs_store *s, const uint8_t *key, size_t klen);
+    cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen,
+                            const uint8_t *expected, size_t elen,
+                            const uint8_t *new_val, size_t nlen);
     cdbs_status cdbs_store_close(cdbs_store *s);
     """
 )

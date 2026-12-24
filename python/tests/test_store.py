@@ -279,3 +279,69 @@ def test_delete_on_closed_store_raises(store: Store) -> None:
     store.close()
     with pytest.raises(StoreClosed):
         store.delete(b"k")
+
+
+def test_cas_matching_swaps(store: Store) -> None:
+    """cas() with the current value as expected swaps and returns True."""
+    store.put(b"k", b"v1")
+    assert store.cas(b"k", b"v1", b"v2") is True
+    assert store.get(b"k") == b"v2"
+
+
+def test_cas_stale_expected_fails_and_preserves(store: Store) -> None:
+    """cas() with a stale expected returns False and leaves the value unchanged (lost race)."""
+    store.put(b"k", b"v1")
+    assert store.cas(b"k", b"v1", b"v2") is True
+    assert store.cas(b"k", b"v1", b"v3") is False  # current is now v2, not v1
+    assert store.get(b"k") == b"v2"
+
+
+def test_cas_absent_key_returns_false(store: Store) -> None:
+    """cas() on an absent key returns False (precondition not met)."""
+    assert store.cas(b"missing", b"v1", b"v2") is False
+
+
+def test_cas_matches_empty_value(store: Store) -> None:
+    """A zero-length expected matches a stored empty value and swaps."""
+    store.put(b"k", b"")
+    assert store.cas(b"k", b"", b"filled") is True
+    assert store.get(b"k") == b"filled"
+
+
+def test_cas_no_lost_update(store: Store) -> None:
+    """Two readers race; only the first cas wins, the second must re-read (no lost update)."""
+    store.put(b"counter", b"0")
+    seen = store.get(b"counter")
+    assert seen == b"0"
+    assert store.cas(b"counter", seen, b"1") is True  # writer A wins
+    assert store.cas(b"counter", seen, b"99") is False  # writer B used the stale read
+    assert store.get(b"counter") == b"1"
+
+
+def test_cas_on_closed_store_raises(store: Store) -> None:
+    """cas() on a closed handle fails closed (StoreClosed)."""
+    store.close()
+    with pytest.raises(StoreClosed):
+        store.cas(b"k", b"a", b"b")
+
+
+def test_cas_rejects_bad_arguments(store: Store) -> None:
+    """cas() validates key/expected/new_value at the boundary, before the FFI."""
+    maxk = int(lib.CDBS_MAX_KEY_LEN)
+    maxv = int(lib.CDBS_MAX_VAL_LEN)
+    with pytest.raises(InvalidArg):
+        store.cas(b"", b"a", b"b")  # empty key
+    with pytest.raises(TooLarge):
+        store.cas(b"x" * (maxk + 1), b"a", b"b")  # oversize key
+    with pytest.raises(TooLarge):
+        store.cas(b"k", b"e" * (maxv + 1), b"b")  # oversize expected
+    with pytest.raises(TooLarge):
+        store.cas(b"k", b"a", b"n" * (maxv + 1))  # oversize new_value
+
+
+def test_delete_rejects_bad_arguments(store: Store) -> None:
+    """delete() validates the key at the boundary, before the FFI."""
+    with pytest.raises(InvalidArg):
+        store.delete(b"")  # empty key
+    with pytest.raises(TooLarge):
+        store.delete(b"x" * (int(lib.CDBS_MAX_KEY_LEN) + 1))  # oversize key

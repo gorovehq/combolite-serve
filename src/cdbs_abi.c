@@ -560,6 +560,58 @@ cdbs_status cdbs_kv_del(cdbs_store *s, const uint8_t *key, size_t klen)
     return CDBS_OK;
 }
 
+cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const uint8_t *expected,
+                        size_t elen, const uint8_t *new_val, size_t nlen)
+{
+    size_t pos = 0;
+    cdb_status st;
+    cdb_value doc;
+    cdb_value field;
+    size_t cur_len = 0;
+    size_t body_len = 0;
+    int found_field = 0;
+    cdbs_status rc;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || key == NULL || expected == NULL ||
+        new_val == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (klen == 0)
+        return CDBS_E_INVALID_ARG;
+    if (klen > CDBS_MAX_KEY_LEN || elen > CDBS_MAX_VAL_LEN || nlen > CDBS_MAX_VAL_LEN)
+        return CDBS_E_TOO_LARGE; /* CWE-190: bound before any read/encode */
+
+    if (!index_find(s, key, klen, &pos))
+        return CDBS_E_NOT_FOUND;
+
+    /* Read the current value and compare it to `expected`. */
+    st = cdb_doc_get(&s->db, s->store_id, s->index[pos].entry, 0u, s->dec_buf, s->dec_cap, &cur_len,
+                     NULL, 0, NULL, NULL);
+    if (st != CDB_OK)
+        return map_core_status(st);
+    if (cdb_value_read(s->dec_buf, cur_len, CDB_ORDER_LITTLE, &doc) != CDB_OK ||
+        doc.type != CDB_TYPE_OBJECT)
+        return CDBS_E_NOMEM; /* internal: we wrote an object, so this cannot happen */
+    if (cdb_value_object_get(&doc, CDB_ORDER_LITTLE, CDBS_DOC_FIELD_VALUE, &field, &found_field) !=
+            CDB_OK ||
+        !found_field || field.type != CDB_TYPE_BINARY)
+        return CDBS_E_NOMEM;
+
+    if (field.payload_len != elen || (elen > 0 && memcmp(field.payload, expected, elen) != 0))
+        return CDBS_E_AGAIN; /* current != expected: caller lost the race, re-read and retry */
+
+#ifdef CDBS_ABI_CHAOS
+    /* red->green: skip the swap so the "new value after CAS" assertion goes RED. */
+    return CDBS_OK;
+#endif
+
+    /* Match: replace with new_val. dec_buf (current) and enc_buf (new) are distinct,
+     * so encoding does not disturb the comparison just made. */
+    rc = encode_value(s, new_val, nlen, &body_len);
+    if (rc != CDBS_OK)
+        return rc;
+    return commit_doc(s, 0, s->index[pos].entry, s->enc_buf, body_len, NULL);
+}
+
 cdbs_status cdbs_store_close(cdbs_store *s)
 {
     if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE)

@@ -179,6 +179,36 @@ class Store:
             return False
         raise _status_to_exc(status)
 
+    def cas(self, key: bytes, expected: bytes, new_value: bytes) -> bool:
+        """Atomic compare-and-swap (ABI 0.4 / #10) -- the no-lost-update primitive.
+
+        Replaces the value under ``key`` with ``new_value`` only if the current value equals
+        ``expected`` byte-for-byte, in one uninterruptible call. Returns ``True`` if it swapped,
+        ``False`` if the precondition failed -- the key is absent or its current value differs, so
+        the caller should re-read and retry. Wrong-typed or out-of-bounds arguments raise a typed
+        :mod:`combolite_serve.errors` exception before crossing the FFI.
+        """
+        handle = self._check_open()
+        key = _validate_bytes("key", key)
+        expected = _validate_bytes("expected", expected)
+        new_value = _validate_bytes("new_value", new_value)
+        if len(key) == 0:
+            raise InvalidArg("key must be non-empty")
+        if len(key) > int(lib.CDBS_MAX_KEY_LEN):
+            raise TooLarge(f"key length {len(key)} exceeds bound {int(lib.CDBS_MAX_KEY_LEN)}")
+        if len(expected) > int(lib.CDBS_MAX_VAL_LEN):
+            raise TooLarge(f"expected length {len(expected)} exceeds bound")
+        if len(new_value) > int(lib.CDBS_MAX_VAL_LEN):
+            raise TooLarge(f"new_value length {len(new_value)} exceeds bound")
+        status = lib.cdbs_kv_cas(
+            handle, key, len(key), expected, len(expected), new_value, len(new_value)
+        )
+        if int(status) == int(lib.CDBS_OK):
+            return True
+        if int(status) in (int(lib.CDBS_E_AGAIN), int(lib.CDBS_E_NOT_FOUND)):
+            return False
+        raise _status_to_exc(status)
+
     def keys(self) -> list[bytes]:
         """Return every key currently stored (the enumeration primitive, ABI 0.2 / #10).
 
