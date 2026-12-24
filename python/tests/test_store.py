@@ -211,3 +211,37 @@ def test_roundtrip_red_green_chaos(store: Store) -> None:
     assert corrupted is not None
     assert corrupted != b"value"  # red lever fires -> equality would have failed
     assert corrupted[1:] == b"value"[1:]  # only the first byte was flipped
+
+
+def test_keys_empty_store(store: Store) -> None:
+    """A fresh store enumerates to no keys."""
+    assert store.keys() == []
+
+
+def test_keys_enumerates_all_distinct_keys(store: Store) -> None:
+    """keys() returns exactly the stored keys (order is internal, so compare the set)."""
+    store.put(b"alpha", b"1")
+    store.put(b"beta", b"2")
+    store.put(b"g", b"3")
+    assert sorted(store.keys()) == [b"alpha", b"beta", b"g"]
+
+
+def test_keys_upsert_does_not_duplicate(store: Store) -> None:
+    """A re-put of an existing key is an upsert, not a new enumeration slot."""
+    store.put(b"k", b"1")
+    store.put(b"k", b"2")  # upsert
+    assert store.keys() == [b"k"]
+
+
+def test_keys_round_trips_a_max_length_key(store: Store) -> None:
+    """A key at the ABI bound enumerates byte-exact (exercises the full key buffer)."""
+    big = b"x" * int(lib.CDBS_MAX_KEY_LEN)
+    store.put(big, b"v")
+    assert store.keys() == [big]
+
+
+def test_keys_on_closed_store_raises(store: Store) -> None:
+    """keys() on a closed handle fails closed (StoreClosed), like every other op."""
+    store.close()
+    with pytest.raises(StoreClosed):
+        store.keys()

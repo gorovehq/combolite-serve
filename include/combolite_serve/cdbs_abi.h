@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 1u
+#define CDBS_ABI_VERSION_MINOR 2u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -111,6 +111,32 @@ cdbs_status cdbs_kv_put(cdbs_store *s, const uint8_t *key, size_t klen, const ui
  * out_len is set on CDBS_OK, CDBS_E_NOT_FOUND, and CDBS_E_BUFFER_TOO_SMALL. */
 cdbs_status cdbs_kv_get(cdbs_store *s, const uint8_t *key, size_t klen, uint8_t *buf, size_t cap,
                         size_t *out_len);
+
+/* Reports via *out_count how many keys the store currently holds (the enumerable
+ * count for cdbs_kv_key_at). Returns:
+ *   CDBS_OK              *out_count set.
+ *   CDBS_E_INVALID_ARG   s / out_count NULL (or a dead handle).
+ * The count is a snapshot: a concurrent put/delete changes it, so an enumeration
+ * (count + key_at) is consistent only under external serialization of the
+ * handle. Added in ABI 0.2 (scan support; gorovehq/combolite-serve#10). */
+cdbs_status cdbs_kv_count(const cdbs_store *s, size_t *out_count);
+
+/* Copies the key at enumeration index `i` (0 <= i < count) into `buf` (cap
+ * bytes) and reports its length via *out_klen -- the enumeration primitive the
+ * DocStorePort query path needs (there is no byte-ordering guarantee across
+ * keys; callers filter/sort). Mirrors cdbs_kv_get's buffer protocol. Returns:
+ *   CDBS_OK                 copied *out_klen bytes.
+ *   CDBS_E_INVALID_ARG      s / out_klen NULL, or buf NULL with cap != 0 (a
+ *                           0-cap size probe is allowed).
+ *   CDBS_E_NOT_FOUND        i >= count; *out_klen = 0.
+ *   CDBS_E_BUFFER_TOO_SMALL cap < the key length; *out_klen = needed, nothing
+ *                           written.
+ * *out_klen is set on CDBS_OK, CDBS_E_NOT_FOUND, and CDBS_E_BUFFER_TOO_SMALL.
+ * Enumeration order is the store's internal order and is only a stable snapshot
+ * under external serialization (as for cdbs_kv_count). Added in ABI 0.2
+ * (gorovehq/combolite-serve#10). */
+cdbs_status cdbs_kv_key_at(const cdbs_store *s, size_t i, uint8_t *buf, size_t cap,
+                           size_t *out_klen);
 
 /* Closes `s`, releasing every owned resource exactly once. Returns CDBS_OK on a
  * live handle. CDBS_E_INVALID_ARG on NULL (the guarded misuse path): after a
