@@ -51,6 +51,11 @@ non-blocking API, async I/O) and remains stdlib-only for its own primitives.
 - **Threaded code uses POSIX pthreads, never C11 `<threads.h>`** (`pthread_create`/`pthread_mutex`/
   `pthread_cond`). TSan does not instrument C11 `thrd_create` threads — they SEGV at worker entry, so
   the gate can't run on them (ADR-0013, serve#16). Keep new threaded code on `pthread_*`.
+- The TSan build runs a fail-closed **preflight** (`tests/tsan_preflight.c`, a required CTest setup
+  fixture) that exercises a cross-thread heap access under instrumentation before the gate's verdict
+  is trusted: if the TSan runtime can't instrument this toolchain's threads it fails with a clear
+  message and leaves the threaded tests un-run, instead of a confusing mid-suite SEGV.
+  `-DCDBS_TSAN_PREFLIGHT_CHAOS=ON` is its red→green lever (serve#16, ADR-0013).
 - Depends on `combolite-core` (concurrent profile); binds per-worker sessions by including the core's
   `src/cdb_db.h` directly (ADR-0012 — no facade, no public-header prerequisite).
 
