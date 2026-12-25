@@ -9,7 +9,7 @@ Design: `combolite-core/docs/adr/0010-async-multithreaded-serving-layer.md`.
 
 ## Status
 
-Slice **SV1** — worker-pool skeleton (C11 `<threads.h>`, bounded job queue,
+Slice **SV1** — worker-pool skeleton (POSIX pthreads, bounded job queue,
 fail-closed, graceful drain). Next: SV2 non-blocking completion API, SV3 async
 I/O (io_uring/epoll + fallback), SV4 concurrent-reader fan-out (TSan), SV5 the
 JEV enforcement gates.

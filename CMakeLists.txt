@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(combolite_serve C)
 
-set(CMAKE_C_STANDARD 11)          # <threads.h> / <stdatomic.h> are C11
+set(CMAKE_C_STANDARD 11)          # <stdatomic.h> is C11
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
