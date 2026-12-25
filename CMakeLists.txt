@@ -119,6 +119,27 @@ target_compile_options(test_future PRIVATE ${CDBS_WARNINGS} ${CDBS_SAN_FLAGS})
 target_link_libraries(test_future PRIVATE cdbs_serve)
 add_test(NAME test_future COMMAND test_future)
 
+# TSan gate preflight (serve#16, ADR-0013): a fail-closed guard that the TSan
+# runtime can instrument this toolchain's threading BEFORE the data-race gate's
+# verdict is trusted. Thread-build only; registered as a required SETUP FIXTURE for
+# the threaded tests, so a TSan runtime that cannot instrument a cross-thread heap
+# access fails the gate with a clear message (and leaves test_pool/test_future
+# un-run) instead of a confusing mid-suite SEGV that reads like a data race.
+if(CDBS_SANITIZE STREQUAL "thread")
+  option(CDBS_TSAN_PREFLIGHT_CHAOS
+         "Build the TSan preflight on C11 thrd_create (red->green: it SEGVs under TSan, proving the preflight detects an uninstrumentable toolchain)" OFF)
+  add_executable(tsan_preflight tests/tsan_preflight.c)
+  target_compile_options(tsan_preflight PRIVATE ${CDBS_WARNINGS} ${CDBS_SAN_FLAGS})
+  target_link_options(tsan_preflight PRIVATE ${CDBS_SAN_FLAGS})
+  target_link_libraries(tsan_preflight PRIVATE Threads::Threads)
+  if(CDBS_TSAN_PREFLIGHT_CHAOS)
+    target_compile_definitions(tsan_preflight PRIVATE CDBS_TSAN_PREFLIGHT_CHAOS)
+  endif()
+  add_test(NAME tsan_preflight COMMAND tsan_preflight)
+  set_tests_properties(tsan_preflight PROPERTIES FIXTURES_SETUP TSAN_RUNTIME_OK)
+  set_tests_properties(test_pool test_future PROPERTIES FIXTURES_REQUIRED TSAN_RUNTIME_OK)
+endif()
+
 # B0a adversarial C unit test: links the ABI shared lib (+ core via its PUBLIC
 # deps). Does not add CDBS_SAN_FLAGS -- it inherits -fsanitize from `combolite`
 # (PUBLIC) through cdbs_abi, so an ASan+UBSan serve build makes it ASan+UBSan.
