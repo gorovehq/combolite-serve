@@ -3,7 +3,8 @@
 
 #include <stdatomic.h>
 #include <stdlib.h>
-#include <threads.h>
+#include <errno.h>
+#include <pthread.h>
 #include <time.h>
 
 #include "combolite_serve/cdbs_future_internal.h"
@@ -16,8 +17,8 @@
  * completion writer is the worker, concurrent readers are poll/wait. `refcount` is a
  * dual-reference latch (caller + pool); whoever drops the last reference frees. */
 struct cdbs_future {
-    mtx_t fmtx;
-    cnd_t fcnd;              /* broadcast once on completion */
+    pthread_mutex_t fmtx;
+    pthread_cond_t fcnd;              /* broadcast once on completion */
     int done;               /* set-once terminal latch; 0 until COMPLETE */
     cdbs_status job_status; /* valid only once done == 1 */
     void *result;           /* caller-owned pass-through; valid only once done == 1 */
@@ -37,12 +38,12 @@ cdbs_status cdbs__future_create(cdbs_future **out)
     if (f == NULL)
         return CDBS_E_NOMEM;
 
-    if (mtx_init(&f->fmtx, mtx_plain) != thrd_success) {
+    if (pthread_mutex_init(&f->fmtx, NULL) != 0) {
         free(f);
         return CDBS_E_NOMEM;
     }
-    if (cnd_init(&f->fcnd) != thrd_success) {
-        mtx_destroy(&f->fmtx);
+    if (pthread_cond_init(&f->fcnd, NULL) != 0) {
+        pthread_mutex_destroy(&f->fmtx);
         free(f);
         return CDBS_E_NOMEM;
     }
@@ -62,8 +63,8 @@ cdbs_status cdbs__future_create(cdbs_future **out)
 static void future_drop(cdbs_future *f)
 {
     if (atomic_fetch_sub_explicit(&f->refcount, 1, memory_order_acq_rel) == 1) {
-        cnd_destroy(&f->fcnd);
-        mtx_destroy(&f->fmtx);
+        pthread_cond_destroy(&f->fcnd);
+        pthread_mutex_destroy(&f->fmtx);
         free(f);
     }
 }
@@ -73,7 +74,7 @@ void cdbs__future_complete(cdbs_future *f, cdbs_status st, void *result)
     if (f == NULL)
         return;
 
-    mtx_lock(&f->fmtx);
+    pthread_mutex_lock(&f->fmtx);
     f->job_status = st;
     f->result = result;
 #ifndef CDBS_SV2_NO_COMPLETE_SIGNAL
@@ -81,9 +82,9 @@ void cdbs__future_complete(cdbs_future *f, cdbs_status st, void *result)
      * (CDBS_SV2_NO_COMPLETE_SIGNAL) skips it to prove the poll/wait tests go red. The
      * pool reference is still dropped below so the red build does not leak. */
     f->done = 1;
-    cnd_broadcast(&f->fcnd);
+    pthread_cond_broadcast(&f->fcnd);
 #endif
-    mtx_unlock(&f->fmtx);
+    pthread_mutex_unlock(&f->fmtx);
 
     future_drop(f); /* drop the pool reference */
 }
@@ -97,8 +98,8 @@ void cdbs__future_destroy(cdbs_future *f)
 {
     if (f == NULL)
         return;
-    cnd_destroy(&f->fcnd);
-    mtx_destroy(&f->fmtx);
+    pthread_cond_destroy(&f->fcnd);
+    pthread_mutex_destroy(&f->fmtx);
     free(f);
 }
 
@@ -108,7 +109,7 @@ cdbs_status cdbs_future_poll(cdbs_future *f, int *done, cdbs_status *job_status,
     if (f == NULL || done == NULL)
         return CDBS_E_INVALID_ARG;
 
-    mtx_lock(&f->fmtx);
+    pthread_mutex_lock(&f->fmtx);
     *done = f->done;
     if (f->done) {
         if (job_status != NULL)
@@ -116,7 +117,7 @@ cdbs_status cdbs_future_poll(cdbs_future *f, int *done, cdbs_status *job_status,
         if (result != NULL)
             *result = f->result;
     }
-    mtx_unlock(&f->fmtx);
+    pthread_mutex_unlock(&f->fmtx);
     return CDBS_OK;
 }
 
@@ -126,7 +127,7 @@ cdbs_status cdbs_future_wait(cdbs_future *f, int64_t timeout_ns, int *done,
     if (f == NULL || done == NULL || timeout_ns < 0)
         return CDBS_E_INVALID_ARG; /* fail closed: no infinite wait */
 
-    mtx_lock(&f->fmtx);
+    pthread_mutex_lock(&f->fmtx);
     if (!f->done && timeout_ns > 0) {
         struct timespec deadline;
         int64_t sec, nsec;
@@ -142,10 +143,10 @@ cdbs_status cdbs_future_wait(cdbs_future *f, int64_t timeout_ns, int *done,
         deadline.tv_nsec = (long)nsec;
 
         while (!f->done) {
-            int r = cnd_timedwait(&f->fcnd, &f->fmtx, &deadline);
-            if (r == thrd_timedout)
+            int r = pthread_cond_timedwait(&f->fcnd, &f->fmtx, &deadline);
+            if (r == ETIMEDOUT)
                 break; /* bounded: deadline reached */
-            if (r != thrd_success)
+            if (r != 0)
                 break; /* fail closed: stop waiting on a primitive error */
         }
     }
@@ -156,7 +157,7 @@ cdbs_status cdbs_future_wait(cdbs_future *f, int64_t timeout_ns, int *done,
         if (result != NULL)
             *result = f->result;
     }
-    mtx_unlock(&f->fmtx);
+    pthread_mutex_unlock(&f->fmtx);
     return CDBS_OK;
 }
 
@@ -165,16 +166,16 @@ cdbs_status cdbs_future_release(cdbs_future *f)
     if (f == NULL)
         return CDBS_E_INVALID_ARG;
 
-    mtx_lock(&f->fmtx);
+    pthread_mutex_lock(&f->fmtx);
     if (f->caller_released) {
         /* Repeat release of a still-live block: guarded fail-closed, never a second
          * drop / double-free. (The block is alive here because the pool reference is
          * still held -- i.e. the future was released before completion.) */
-        mtx_unlock(&f->fmtx);
+        pthread_mutex_unlock(&f->fmtx);
         return CDBS_E_INVALID_ARG;
     }
     f->caller_released = 1;
-    mtx_unlock(&f->fmtx);
+    pthread_mutex_unlock(&f->fmtx);
 
     future_drop(f); /* drop the caller reference */
     return CDBS_OK;

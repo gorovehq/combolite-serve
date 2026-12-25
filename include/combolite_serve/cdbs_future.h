@@ -9,7 +9,7 @@
  * (single terminal latch carrying job_status + result; a failure or shutdown is
  * COMPLETE with a non-OK job_status, NOT a separate state) -> RELEASED.
  *
- * Tenets (combolite CLAUDE.md): EFFICIENCY -- stdlib-only (<threads.h>), one small
+ * Tenets (combolite CLAUDE.md): EFFICIENCY -- stdlib-only (POSIX pthreads), one small
  * heap block per future, no retained list (bounded by queue_cap + workers); SPEED --
  * the per-future lock is held only for the tiny completion write and the poll/wait
  * reads, never across a task body; SECURITY -- fail-closed on NULL / misuse / repeat
