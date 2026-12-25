@@ -48,6 +48,9 @@ non-blocking API, async I/O) and remains stdlib-only for its own primitives.
 
 - C11, `-Wall -Wextra -Wpedantic -Werror`. `cmake -DCDBS_SANITIZE=address` (ASan+UBSan) and
   `-DCDBS_SANITIZE=thread` (TSan, the data-race gate) are both merge-blocking for threaded code.
+- **Threaded code uses POSIX pthreads, never C11 `<threads.h>`** (`pthread_create`/`pthread_mutex`/
+  `pthread_cond`). TSan does not instrument C11 `thrd_create` threads — they SEGV at worker entry, so
+  the gate can't run on them (ADR-0013, serve#16). Keep new threaded code on `pthread_*`.
 - Depends on `combolite-core` (concurrent profile); binds per-worker sessions by including the core's
   `src/cdb_db.h` directly (ADR-0012 — no facade, no public-header prerequisite).
 

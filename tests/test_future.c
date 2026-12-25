@@ -20,7 +20,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <threads.h>
+#include <pthread.h>
+#include <sched.h>
 
 /* A generous but BOUNDED wait budget for tasks we expect to complete promptly. */
 #define WAIT_GENEROUS_NS ((int64_t)5 * 1000 * 1000 * 1000) /* 5 s */
@@ -57,7 +58,7 @@ static cdbs_status task_gated(void *arg, void **result)
     (void)arg;
     atomic_store_explicit(&g_started, 1, memory_order_release);
     while (atomic_load_explicit(&g_gate, memory_order_acquire) == 0)
-        thrd_yield();
+        sched_yield();
     *result = NULL;
     return CDBS_OK;
 }
@@ -253,7 +254,7 @@ static void test_submit_async_failclosed(void)
     /* Occupy the single worker with a gated task, then fill the queue (cap 2). */
     assert(cdbs_pool_submit_async(p, task_gated, NULL, &f0) == CDBS_OK);
     while (atomic_load_explicit(&g_started, memory_order_acquire) == 0)
-        thrd_yield(); /* f0 is now in-flight and blocked */
+        sched_yield(); /* f0 is now in-flight and blocked */
     assert(cdbs_pool_submit_async(p, task_noop, NULL, &f1) == CDBS_OK);
     assert(cdbs_pool_submit_async(p, task_noop, NULL, &f2) == CDBS_OK);
 
@@ -272,17 +273,17 @@ static void test_submit_async_failclosed(void)
 
 /* ---- AC3: fail-closed after shutdown has begun ---------------------------- */
 
-static int shutdown_thread(void *arg)
+static void *shutdown_thread(void *arg)
 {
     cdbs_pool_shutdown((cdbs_pool *)arg); /* frees the pool on return */
-    return 0;
+    return NULL;
 }
 
 static void test_submit_after_shutdown(void)
 {
     cdbs_pool *p = NULL;
     cdbs_future *f0 = NULL;
-    thrd_t t;
+    pthread_t t;
 
     reset_gate();
     assert(cdbs_pool_create(&p, 1u, 32u) == CDBS_OK);
@@ -291,8 +292,8 @@ static void test_submit_after_shutdown(void)
      * and sticky while the pool is still alive, giving a deterministic window. */
     assert(cdbs_pool_submit_async(p, task_gated, NULL, &f0) == CDBS_OK);
     while (atomic_load_explicit(&g_started, memory_order_acquire) == 0)
-        thrd_yield();
-    assert(thrd_create(&t, shutdown_thread, p) == thrd_success);
+        sched_yield();
+    assert(pthread_create(&t, NULL, shutdown_thread, p) == 0);
 
     /* Spin until submit observes the shutdown flag (guaranteed: the shutdown thread
      * sets it before joining, and it never clears). Interim OK submits are released;
@@ -307,11 +308,11 @@ static void test_submit_after_shutdown(void)
         if (s == CDBS_OK)
             assert(cdbs_future_release(probe) == CDBS_OK);
         /* s == CDBS_E_AGAIN -> queue momentarily full; retry. */
-        thrd_yield();
+        sched_yield();
     }
 
     atomic_store_explicit(&g_gate, 1, memory_order_release); /* unblock -> join finishes */
-    assert(thrd_join(t, NULL) == thrd_success);
+    assert(pthread_join(t, NULL) == 0);
     assert(cdbs_future_release(f0) == CDBS_OK); /* f0 completed; drop caller ref */
     printf("test_submit_after_shutdown: PASS\n");
 }
@@ -324,7 +325,7 @@ static void test_shutdown_completes_all_futures(void)
     cdbs_pool *p = NULL;
     cdbs_future *fg = NULL;
     cdbs_future *fs[Q];
-    thrd_t t;
+    pthread_t t;
     int i;
     int done = 0;
     cdbs_status st = CDBS_E_INVALID_ARG;
@@ -335,14 +336,14 @@ static void test_shutdown_completes_all_futures(void)
     /* An in-flight gated task (will COMPLETE with its real OK status)... */
     assert(cdbs_pool_submit_async(p, task_gated, NULL, &fg) == CDBS_OK);
     while (atomic_load_explicit(&g_started, memory_order_acquire) == 0)
-        thrd_yield();
+        sched_yield();
     /* ...plus Q queued tasks behind it that cannot run while the worker is gated. */
     for (i = 0; i < Q; i++) {
         fs[i] = NULL;
         assert(cdbs_pool_submit_async(p, task_noop, NULL, &fs[i]) == CDBS_OK);
     }
 
-    assert(thrd_create(&t, shutdown_thread, p) == thrd_success);
+    assert(pthread_create(&t, NULL, shutdown_thread, p) == 0);
 
     /* Confirm the shutdown flag is committed (so the queued tasks are guaranteed to
      * be fail-closed, not run) BEFORE releasing the gate. */
@@ -353,11 +354,11 @@ static void test_shutdown_completes_all_futures(void)
             break;
         if (s == CDBS_OK)
             assert(cdbs_future_release(probe) == CDBS_OK);
-        thrd_yield();
+        sched_yield();
     }
 
     atomic_store_explicit(&g_gate, 1, memory_order_release);
-    assert(thrd_join(t, NULL) == thrd_success); /* pool fully drained + freed */
+    assert(pthread_join(t, NULL) == 0); /* pool fully drained + freed */
 
     /* Every future is terminal: none left pending (no stranded future). The in-flight
      * gated task completed OK; the queued tasks were fail-closed with E_SHUTDOWN. */
@@ -387,7 +388,7 @@ static void test_double_release_guarded(void)
     assert(cdbs_pool_create(&p, 1u, 4u) == CDBS_OK);
     assert(cdbs_pool_submit_async(p, task_gated, NULL, &f) == CDBS_OK);
     while (atomic_load_explicit(&g_started, memory_order_acquire) == 0)
-        thrd_yield(); /* f is in-flight, not yet complete */
+        sched_yield(); /* f is in-flight, not yet complete */
 
     /* Release the caller ref while the pool ref still holds the block alive. A second
      * release is rejected fail-closed -- never a double-free (ASan clean). */

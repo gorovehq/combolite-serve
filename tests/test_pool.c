@@ -10,7 +10,8 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
-#include <threads.h>
+#include <pthread.h>
+#include <sched.h>
 
 static atomic_int g_counter;
 
@@ -59,7 +60,7 @@ static void gate_job(void *arg)
     (void)arg;
     atomic_store(&g_started, 1);
     while (atomic_load_explicit(&g_release, memory_order_acquire) == 0)
-        thrd_yield();
+        sched_yield();
 }
 
 /* A full bounded queue rejects a non-blocking submit with CDBS_E_AGAIN. */
@@ -73,7 +74,7 @@ static void test_bounded_try_submit(void)
     /* A occupies the single worker and blocks. */
     assert(cdbs_pool_submit(p, gate_job, NULL) == CDBS_OK);
     while (atomic_load(&g_started) == 0)
-        thrd_yield(); /* A is now running + blocked */
+        sched_yield(); /* A is now running + blocked */
 
     /* Fill the queue to capacity (2), then the next try must fail closed. */
     assert(cdbs_pool_try_submit(p, inc_job, NULL) == CDBS_OK);

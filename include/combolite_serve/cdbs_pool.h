@@ -1,6 +1,6 @@
 /* combolite-serve: worker pool (ADR-0010 slice SV1).
  *
- * A fixed-size pool of stdlib (C11 <threads.h>) worker threads draining a
+ * A fixed-size pool of stdlib (POSIX pthreads) worker threads draining a
  * BOUNDED job queue. This is the concurrency infrastructure for the async
  * serving layer above the embeddable combolite-core: parallelism lives here, the
  * core stays single-threaded and is never linked with threads. SV1 provides the
