@@ -24,6 +24,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "combolite_serve/cdbs_abi.h"
 
@@ -36,6 +39,13 @@ static void check(int cond, const char *what)
         g_failures++;
     }
 }
+
+#if defined(__SANITIZE_THREAD__)
+/* The two-process tests open a store, which starts a thread, after fork();
+ * ThreadSanitizer ends such a child unless told not to. */
+const char *__tsan_default_options(void);
+const char *__tsan_default_options(void) { return "die_after_fork=0"; }
+#endif
 
 /* ---------------------------------------------------------- temp-dir harness */
 
@@ -551,6 +561,120 @@ static void test_reopen_persists_index(void)
     rmtree(dir);
 }
 
+/* ----------------------------------------- compare-and-swap across processes */
+
+static cdbs_status cas_retry(cdbs_store *s, const char *key, const char *from, const char *to)
+{
+    return cdbs_kv_cas(s, (const uint8_t *)key, strlen(key), (const uint8_t *)from, strlen(from),
+                       (const uint8_t *)to, strlen(to));
+}
+
+/* This handle knows only "1". Another process swaps "1" for "2" and closes; a
+ * swap from "1" must then lose. Deterministic: the processes take turns. */
+static void test_cas_sees_other_process(void)
+{
+    char dir[256], base[512];
+    uint8_t buf[32];
+    size_t len = 0;
+    int status = -1, tries;
+    pid_t pid;
+    cdbs_status rc = CDBS_E_AGAIN;
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+
+    check(cdbs_kv_put(s, (const uint8_t *)"k", 1u, (const uint8_t *)"1", 1u) == CDBS_OK, "2proc: put");
+    /* Another process sees a new key only once it is in the archive. */
+    cdbs_store_close(s);
+    s = NULL;
+    check(cdbs_store_open(&s, base, "tenant_a") == CDBS_OK && s != NULL, "2proc: reopen");
+    if (s == NULL)
+        return;
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0) {
+        cdbs_store *o = NULL;
+        rc = cdbs_store_open(&o, base, "tenant_a");
+        for (tries = 0; rc == CDBS_OK && tries < 200; tries++) {
+            rc = cas_retry(o, "k", "1", "2");
+            if (rc != CDBS_E_AGAIN)
+                break;
+            rc = CDBS_OK;
+        }
+        if (o != NULL)
+            cdbs_store_close(o);
+        _exit(rc == CDBS_OK && tries < 200 ? 0 : 1);
+    }
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "2proc: the other process swapped 1 -> 2");
+
+    check(cas_retry(s, "k", "1", "3") == CDBS_E_AGAIN, "2proc: a swap from the replaced value is E_AGAIN");
+    check(cdbs_kv_get(s, (const uint8_t *)"k", 1u, buf, sizeof buf, &len) == CDBS_OK && len == 1u &&
+              buf[0] == '2',
+          "2proc: the other process's value is still there");
+    check(cas_retry(s, "k", "2", "3") == CDBS_OK, "2proc: the handle still works after a lost swap");
+    cdbs_store_close(s);
+    rmtree(dir);
+}
+
+/* Several processes count in one key at once: every swap reported OK must be in
+ * the total. */
+static void test_cas_no_lost_update(void)
+{
+    enum { PROCS = 3, SECONDS = 4, EACH = 150 };
+    char dir[256], base[512];
+    uint8_t buf[32] = { 0 };
+    size_t len = 0;
+    int fds[2], w, ok, sum = 0, got = 0;
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+
+    check(cdbs_kv_put(s, (const uint8_t *)"n", 1u, (const uint8_t *)"0", 1u) == CDBS_OK, "count: put");
+    cdbs_store_close(s);
+    if (pipe(fds) != 0) {
+        check(0, "count: pipe");
+        return;
+    }
+    fflush(NULL);
+    for (w = 0; w < PROCS; w++) {
+        if (fork() == 0) {
+            cdbs_store *o = NULL;
+            time_t end = time(NULL) + SECONDS;
+            ok = 0;
+            if (cdbs_store_open(&o, base, "tenant_a") == CDBS_OK) {
+                while (ok < EACH && time(NULL) < end) {
+                    char from[32], to[32];
+                    size_t n = 0;
+                    if (cdbs_kv_get(o, (const uint8_t *)"n", 1u, (uint8_t *)from, sizeof from - 1u, &n) !=
+                        CDBS_OK)
+                        continue;
+                    from[n] = '\0';
+                    snprintf(to, sizeof to, "%d", atoi(from) + 1);
+                    if (cas_retry(o, "n", from, to) == CDBS_OK)
+                        ok++;
+                }
+                cdbs_store_close(o);
+            }
+            _exit(write(fds[1], &ok, sizeof ok) == (ssize_t)sizeof ok ? 0 : 1);
+        }
+    }
+    close(fds[1]);
+    while (wait(NULL) > 0)
+        ;
+    while (read(fds[0], &ok, sizeof ok) == (ssize_t)sizeof ok) {
+        sum += ok;
+        got++;
+    }
+    close(fds[0]);
+    s = NULL;
+    check(got == PROCS && sum > 0, "count: every process reported, and some swaps succeeded");
+    check(cdbs_store_open(&s, base, "tenant_a") == CDBS_OK &&
+              cdbs_kv_get(s, (const uint8_t *)"n", 1u, buf, sizeof buf - 1u, &len) == CDBS_OK,
+          "count: read the total");
+    printf("test_abi: %d swaps reported OK, value %s\n", sum, (const char *)buf);
+    check(atoi((const char *)buf) == sum, "count: no successful swap was lost");
+    if (s != NULL)
+        cdbs_store_close(s);
+    rmtree(dir);
+}
+
 int main(void)
 {
     printf("test_abi: ABI version %u.%u\n", CDBS_ABI_VERSION_MAJOR, CDBS_ABI_VERSION_MINOR);
@@ -567,6 +691,8 @@ int main(void)
     test_scan_count_and_key_at();
     test_delete_removes_key();
     test_cas_atomic_swap();
+    test_cas_sees_other_process();
+    test_cas_no_lost_update();
     test_reopen_persists_index();
     test_partial_open_failure_no_leak();
 

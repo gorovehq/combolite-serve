@@ -148,3 +148,14 @@ target_compile_options(test_abi PRIVATE ${CDBS_WARNINGS} ${CDBS_COV_FLAGS})
 target_link_options(test_abi PRIVATE ${CDBS_COV_FLAGS})
 target_link_libraries(test_abi PRIVATE cdbs_abi)
 add_test(NAME test_abi COMMAND test_abi)
+
+# The compare-and-swap race, made deterministic: the ABI source is compiled into
+# the test with cdb_tx_begin renamed, so the test can act just before it.
+add_executable(test_cas_race tests/test_cas_race.c src/cdbs_abi.c)
+target_compile_definitions(test_cas_race PRIVATE cdb_tx_begin=cdbs_test_tx_begin)
+target_include_directories(test_cas_race PRIVATE include ${CDBS_CORE_SRC} ${CDBS_CORE_INC})
+target_compile_options(test_cas_race PRIVATE ${CDBS_WARNINGS_CORE})
+target_link_libraries(test_cas_race PRIVATE combolite Threads::Threads)
+if(NOT CDBS_ABI_CHAOS)
+  add_test(NAME test_cas_race COMMAND test_cas_race)
+endif()

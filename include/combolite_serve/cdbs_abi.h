@@ -155,12 +155,14 @@ cdbs_status cdbs_kv_del(cdbs_store *s, const uint8_t *key, size_t klen);
 /* Atomic compare-and-swap -- the no-lost-update primitive. Replaces the value
  * stored under `key` with `new_val` (nlen bytes) ONLY if the current value equals
  * `expected` (elen bytes) byte-for-byte; the read-compare-replace is one
- * uninterruptible call so two writers cannot clobber each other. Returns:
+ * transaction, so two writers cannot clobber each other, in this process or
+ * another. Returns:
  *   CDBS_OK              current == expected; replaced with new_val.
  *   CDBS_E_INVALID_ARG   s / key / expected / new_val NULL, or klen == 0.
  *   CDBS_E_TOO_LARGE     klen > CDBS_MAX_KEY_LEN, or elen/nlen > CDBS_MAX_VAL_LEN.
  *   CDBS_E_NOT_FOUND     no value is stored under key (nothing swapped).
- *   CDBS_E_AGAIN         current != expected -- the caller lost the race; it
+ *   CDBS_E_AGAIN         current != expected, or another writer holds or just
+ *                        changed the entry -- the caller lost the race; it
  *                        should re-read and retry (nothing swapped).
  *   CDBS_E_NOMEM         a core read/encode/commit failed (nothing committed).
  * A zero-length expected (elen == 0, non-NULL) matches a stored empty value.
