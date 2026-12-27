@@ -634,6 +634,15 @@ cdbs_status cdbs_kv_del(cdbs_store *s, const uint8_t *key, size_t klen)
     return CDBS_OK;
 }
 
+/* Status mapping for the compare-and-swap: another writer holding or changing
+ * the entry is the race the caller retries, not an internal failure. */
+static cdbs_status cas_status(cdb_status st)
+{
+    if (st == CDB_E_COLLISION || st == CDB_E_BUSY || st == CDB_E_TIMEOUT)
+        return CDBS_E_AGAIN;
+    return map_core_status(st);
+}
+
 cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const uint8_t *expected,
                         size_t elen, const uint8_t *new_val, size_t nlen)
 {
@@ -657,36 +666,66 @@ cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const ui
     if (!index_find(s, key, klen, &pos))
         return CDBS_E_NOT_FOUND;
 
-    /* Read the current value and compare it to `expected`. */
-    st = cdb_doc_get(&s->db, s->store_id, s->index[pos].entry, 0u, s->dec_buf, s->dec_cap, &cur_len,
-                     NULL, 0, NULL, NULL);
-    if (st != CDB_OK)
-        return map_core_status(st);
-    if (cdb_value_read(s->dec_buf, cur_len, CDB_ORDER_LITTLE, &doc) != CDB_OK ||
-        doc.type != CDB_TYPE_OBJECT)
-        return CDBS_E_NOMEM; /* internal: we wrote an object, so this cannot happen */
-    if (cdb_value_object_get(&doc, CDB_ORDER_LITTLE, CDBS_DOC_FIELD_VALUE, &field, &found_field) !=
-            CDB_OK ||
-        !found_field || field.type != CDB_TYPE_BINARY)
-        return CDBS_E_NOMEM;
-
-    if (field.payload_len != elen || (elen > 0 && memcmp(field.payload, expected, elen) != 0))
-        return CDBS_E_AGAIN; /* current != expected: caller lost the race, re-read and retry */
-
-#ifdef CDBS_ABI_CHAOS
-    /* red->green: skip the swap so the "new value after CAS" assertion goes RED. */
-    return CDBS_OK;
-#endif
-
-    /* Match: replace with new_val. dec_buf (current) and enc_buf (new) are distinct,
-     * so encoding does not disturb the comparison just made. */
+    /* Encode first: it needs no transaction, and dec_buf (current) and enc_buf
+     * (new) are distinct. */
     rc = encode_value(s, new_val, nlen, &body_len);
     if (rc != CDBS_OK)
         return rc;
-    /* cas only ever replaces an existing key; the summary arg is ignored on a
-     * replace (the stored key is kept), passed here only for call-site uniformity. */
-    return commit_doc(s, 0, s->index[pos].entry, (const char *)key, klen, s->enc_buf, body_len,
-                      NULL);
+
+    /* Compare and swap inside ONE transaction. The begin moves this handle to the
+     * newest archive state, and the engine refuses the commit if another writer
+     * changed the entry after that. A compare made before the begin would miss a
+     * write that landed in between, and then overwrite it. */
+    st = cdb_tx_begin(&s->db, CDB_DURABILITY_DEFAULT);
+    if (st != CDB_OK)
+        return cas_status(st);
+
+    st = cdb_doc_get(&s->db, s->store_id, s->index[pos].entry, 0u, s->dec_buf, s->dec_cap, &cur_len,
+                     NULL, 0, NULL, NULL);
+    if (st != CDB_OK) {
+        rc = cas_status(st);
+        goto abort_tx;
+    }
+    if (cdb_value_read(s->dec_buf, cur_len, CDB_ORDER_LITTLE, &doc) != CDB_OK ||
+        doc.type != CDB_TYPE_OBJECT ||
+        cdb_value_object_get(&doc, CDB_ORDER_LITTLE, CDBS_DOC_FIELD_VALUE, &field, &found_field) !=
+            CDB_OK ||
+        !found_field || field.type != CDB_TYPE_BINARY) {
+        rc = CDBS_E_NOMEM; /* internal: we wrote an object, so this cannot happen */
+        goto abort_tx;
+    }
+    if (field.payload_len != elen || (elen > 0 && memcmp(field.payload, expected, elen) != 0)) {
+        rc = CDBS_E_AGAIN; /* current != expected: caller lost the race, re-read and retry */
+        goto abort_tx;
+    }
+
+#ifdef CDBS_ABI_CHAOS
+    /* red->green: skip the swap so the "new value after CAS" assertion goes RED. */
+    rc = CDBS_OK;
+    goto abort_tx;
+#endif
+
+    /* A replace without a summary keeps the stored key. */
+    st = cdb_doc_replace(&s->db, s->store_id, s->index[pos].entry, NULL, 0, s->enc_buf, body_len);
+    if (st != CDB_OK) {
+        rc = cas_status(st);
+        goto abort_tx;
+    }
+    /* A commit ends the transaction whether or not it succeeds. */
+    st = cdb_tx_commit(&s->db);
+    if (st == CDB_E_COLLISION) {
+        /* The winning write may still be only in the other process's journal,
+         * where this handle can't read it: merge the journals, so the caller's
+         * re-read finds the new value instead of losing the same race again.
+         * Does not wait: if another process holds the archive, it is asked to
+         * merge, and a later retry sees the result. */
+        (void)cdb_db_reconcile_request(&s->db);
+    }
+    return cas_status(st);
+
+abort_tx:
+    (void)cdb_tx_abort(&s->db);
+    return rc;
 }
 
 cdbs_status cdbs_store_close(cdbs_store *s)
