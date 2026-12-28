@@ -173,6 +173,61 @@ static void test_writes_see_live_peer(void)
     remove_dir();
 }
 
+/* After a refresh, a handle that only reads sees what another process, still
+ * open, had committed: new keys, new values and deletes. */
+static void test_refresh_catches_up(void)
+{
+    enum { ROUNDS = 12 };
+    char val[16], c = 0;
+    int to_child[2], to_parent[2], i, status = -1;
+    cdbs_store *s;
+    pid_t pid;
+
+    check(cdbs_store_refresh(NULL) == CDBS_E_INVALID_ARG, "refresh: NULL store rejected");
+    fresh_dir();
+    s = must_open();
+    check(put(s, "gone", "1") == CDBS_OK, "refresh: put");
+    check(cdbs_store_refresh(s) == CDBS_OK && holds(s, "gone", "1"),
+          "refresh: works with no other handle open");
+    if (pipe(to_child) != 0 || pipe(to_parent) != 0)
+        exit(2);
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0) {
+        cdbs_store *o = must_open(); /* s belongs to the parent */
+        int bad = 0;
+        for (i = 0; i < ROUNDS; i++) {
+            (void)snprintf(val, sizeof val, "%d", i);
+            bad |= put(o, "n", val) != CDBS_OK;
+            if (i == 1)
+                bad |= del(o, "gone") != CDBS_OK;
+            bad |= write(to_parent[1], "w", 1u) != 1 || read(to_child[0], &c, 1u) != 1;
+        }
+        bad |= cdbs_store_close(o) != CDBS_OK;
+        _exit(bad);
+    }
+    for (i = 0; i < ROUNDS; i++) {
+        (void)snprintf(val, sizeof val, "%d", i);
+        if (read(to_parent[0], &c, 1u) != 1)
+            break;
+        check(cdbs_store_refresh(s) == CDBS_OK, "refresh: OK while the writer is open");
+        check(holds(s, "n", val), "refresh: the newest value is there");
+        check(i == 0 ? holds(s, "gone", "1") : absent(s, "gone"), "refresh: the delete is there");
+        check(write(to_child[1], "r", 1u) == 1, "refresh: tell the writer");
+    }
+    check(i == ROUNDS, "refresh: every round ran");
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "refresh: the writer succeeded");
+    check(count_of(s) == 1u, "refresh: one key is left");
+    cdbs_store_close(s);
+    for (i = 0; i < 2; i++) {
+        close(to_child[i]);
+        close(to_parent[i]);
+    }
+    remove_dir();
+}
+
 /* Processes add the same SHARED keys and their own keys at once. Every key must
  * exist exactly once, holding a value that some process stored last. */
 static void test_processes_add_same_keys(void)
@@ -289,6 +344,7 @@ int main(void)
     test_two_handles_add_same_key();
     test_stale_handle_sees_new_key();
     test_writes_see_live_peer();
+    test_refresh_catches_up();
     test_processes_add_same_keys();
     test_any_key_bytes();
     if (g_failures != 0) {

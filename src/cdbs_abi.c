@@ -720,6 +720,19 @@ cdbs_status cdbs_kv_get(cdbs_store *s, const uint8_t *key, size_t klen, uint8_t 
     return CDBS_OK;
 }
 
+cdbs_status cdbs_store_refresh(cdbs_store *s)
+{
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE)
+        return CDBS_E_INVALID_ARG;
+#ifdef CDBS_ABI_CHAOS
+    return CDBS_OK; /* red->green: skip it so reads after a refresh stay stale */
+#endif
+    /* Merges every process's committed transactions into the archive and moves
+     * this handle to the result. Always done, not only when other handles are
+     * known: that knowledge is up to one heartbeat old. */
+    return map_core_status(cdb_db_reconcile(&s->db));
+}
+
 /* ---------------------------------------------------------------- enumeration */
 
 static cdbs_status key_list_add(cdbs_key_list *l, const uint8_t *key, size_t klen)

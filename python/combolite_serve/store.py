@@ -81,7 +81,8 @@ class Store:
     Several ``Store`` objects, in one process or several, may use one store.
     Writes are always checked against the others' writes. Reads (:meth:`get`,
     :meth:`keys`) can lag behind them, with no upper limit for a ``Store`` that
-    only reads; use :meth:`cas` to act on a value that must be current.
+    only reads. Call :meth:`refresh` to catch up, and :meth:`cas` to change a
+    value only if it is still the one that was read.
     """
 
     __slots__ = ("_s",)
@@ -217,6 +218,19 @@ class Store:
         if int(status) in (int(lib.CDBS_E_AGAIN), int(lib.CDBS_E_NOT_FOUND)):
             return False
         raise _status_to_exc(status)
+
+    def refresh(self) -> None:
+        """Bring this store up to date with every other handle's writes (ABI 0.5).
+
+        Afterwards, reads show everything committed before this call began. It writes to disk and
+        can wait for other processes, so call it when current data matters, not before every read.
+        Raises :class:`~combolite_serve.errors.Again` if other processes kept the store busy; the
+        call may then be repeated.
+        """
+        handle = self._check_open()
+        status = lib.cdbs_store_refresh(handle)
+        if int(status) != int(lib.CDBS_OK):
+            raise _status_to_exc(status)
 
     def keys(self) -> list[bytes]:
         """Return every key currently stored (the enumeration primitive, ABI 0.2 / #10).

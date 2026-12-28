@@ -30,8 +30,9 @@
  *     wins, whether or not the key existed.
  *   - READS (get, count, key_at) can lag. They show this handle's own writes, and
  *     other handles' writes once those are merged into the archive. There is NO
- *     upper limit on that delay for a handle that only reads. To act on a value
- *     that must be current, use cdbs_kv_cas.
+ *     upper limit on that delay for a handle that only reads. Call
+ *     cdbs_store_refresh to catch up. To change a value only if it is still the
+ *     one that was read, use cdbs_kv_cas.
  *
  * SEAM (deferred, do NOT rely on it as a security boundary in B0a): `namespace`
  * is an UNAUTHENTICATED caller label that names the underlying core
@@ -197,6 +198,20 @@ cdbs_status cdbs_kv_del(cdbs_store *s, const uint8_t *key, size_t klen);
  * Added in ABI 0.4 (gorovehq/combolite-serve#10). */
 cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const uint8_t *expected,
                         size_t elen, const uint8_t *new_val, size_t nlen);
+
+/* Brings this handle up to date: after CDBS_OK, its reads show every write that
+ * any handle, in any process, had committed before this call began. Writes made
+ * later can again be missed. It does not change a snapshot already taken by
+ * cdbs_kv_count; count again for a new one. Returns:
+ *   CDBS_OK              up to date.
+ *   CDBS_E_INVALID_ARG   s NULL (or a dead handle).
+ *   CDBS_E_AGAIN         other processes kept the database busy; reads may still
+ *                        lag, and the call may be repeated.
+ *   CDBS_E_INTERNAL      the core failed to merge the changes.
+ * It merges the other handles' writes into the archive, so it writes to disk and
+ * can wait for other processes, for seconds at worst. Call it when current data
+ * matters, not before every read. Added in ABI 0.5 (serve#25). */
+cdbs_status cdbs_store_refresh(cdbs_store *s);
 
 /* Closes `s`, releasing every owned resource exactly once. Returns CDBS_OK on a
  * live handle. CDBS_E_INVALID_ARG on NULL (the guarded misuse path): after a

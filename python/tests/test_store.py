@@ -255,6 +255,26 @@ def test_two_open_stores_keep_one_copy_of_a_new_key(tmp_path: Path) -> None:
         assert s.get(b"k") == b"B"
 
 
+def test_refresh_shows_another_stores_writes(tmp_path: Path) -> None:
+    """After refresh(), a store that only reads sees the other store's put and delete."""
+    path = str(tmp_path / "shared")
+    with Store.open(path, "ns") as reader, Store.open(path, "ns") as writer:
+        writer.put(b"k", b"1")
+        reader.refresh()
+        assert reader.get(b"k") == b"1"
+        assert reader.keys() == [b"k"]
+        writer.delete(b"k")
+        reader.refresh()
+        assert reader.get(b"k") is None
+
+
+def test_refresh_on_closed_store_raises(store: Store) -> None:
+    """refresh() on a closed handle fails closed (StoreClosed)."""
+    store.close()
+    with pytest.raises(StoreClosed):
+        store.refresh()
+
+
 @pytest.mark.parametrize("key", [b"\xff\xfe\x80", b"\x00", b"\x00" * 512, b"\xc3\x28"])
 def test_key_may_hold_any_bytes(store: Store, key: bytes) -> None:
     """serve#24: a key that isn't UTF-8 is stored, read, listed and deleted exactly."""
