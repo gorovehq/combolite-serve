@@ -14,16 +14,21 @@ adapter (ADR-0009/0012).
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from types import TracebackType
 from typing import Any
 
 from combolite_serve._cdbs import ffi, lib
 from combolite_serve.errors import (
     Again,
+    AlreadyExists,
     CdbsError,
+    DuplicateKeys,
+    DuplicateValue,
     Internal,
     InvalidArg,
     NoMem,
+    NotFound,
     OldLayout,
     Shutdown,
     StoreClosed,
@@ -47,6 +52,8 @@ _STATUS_EXC: dict[int, type[CdbsError]] = {
     int(lib.CDBS_E_TOO_LARGE): TooLarge,
     int(lib.CDBS_E_OLD_LAYOUT): OldLayout,
     int(lib.CDBS_E_INTERNAL): Internal,
+    int(lib.CDBS_E_DUPLICATE_KEYS): DuplicateKeys,
+    int(lib.CDBS_E_EXISTS): AlreadyExists,
 }
 
 
@@ -69,6 +76,39 @@ def _validate_bytes(name: str, value: object) -> bytes:
     if not isinstance(value, bytes):
         raise TypeError(f"{name} must be bytes, not {type(value).__name__}")
     return value
+
+
+@dataclass(frozen=True)
+class Migration:
+    """What :meth:`Store.migrate` did."""
+
+    copied: int
+    """How many keys the new store holds."""
+    duplicates: tuple[DuplicateValue, ...]
+    """Every value of the keys stored more than once; only the readable ones were copied."""
+    other_stores: tuple[str, ...]
+    """Names of the other stores in the source file, which were not copied."""
+
+
+class _Notes:
+    """Collects what the C side reports during one migration."""
+
+    def __init__(self) -> None:
+        self.duplicates: list[DuplicateValue] = []
+        self.other_stores: list[str] = []
+
+
+@ffi.def_extern()  # type: ignore[untyped-decorator]
+def _cdbs_take_note(ctx: Any, note: Any) -> None:
+    notes: _Notes = ffi.from_handle(ctx)
+    name = bytes(ffi.buffer(note.name, note.name_len))
+    if note.kind == lib.CDBS_NOTE_DUPLICATE:
+        digest = bytes(ffi.buffer(note.value_sha256))
+        notes.duplicates.append(
+            DuplicateValue(name, int(note.value_len), digest, bool(note.readable))
+        )
+    elif note.kind == lib.CDBS_NOTE_OTHER_STORE:
+        notes.other_stores.append(name.decode("utf-8", "backslashreplace"))
 
 
 class Store:
@@ -109,6 +149,53 @@ class Store:
         if int(status) != int(lib.CDBS_OK):
             raise _status_to_exc(status)
         return cls(out[0])
+
+    @staticmethod
+    def migrate(
+        src_path: str, dst_path: str, namespace: str, *, keep_readable: bool = False
+    ) -> Migration:
+        """Copy a store written by ABI 0.4 or earlier into a new store at ``dst_path``.
+
+        Close every handle on the source first, in every process. The copy is checked against the
+        source, every key and value, before it appears at ``dst_path``; after a failure nothing is
+        there. The source's data is not changed, so it can be kept as a backup. Only the current
+        values of this ``namespace`` are copied.
+
+        An old store can hold a key more than once. That raises
+        :class:`~combolite_serve.errors.DuplicateKeys`, unless ``keep_readable`` is true: then the
+        value that ABI 0.4 returned is copied, and the result lists the others.
+
+        Also raises :class:`~combolite_serve.errors.NotFound` (no such source),
+        :class:`~combolite_serve.errors.AlreadyExists` (something is at ``dst_path``),
+        :class:`~combolite_serve.errors.Again` (the source is in use), and
+        :class:`~combolite_serve.errors.InvalidArg` (not an old store).
+        """
+        args = {"src_path": src_path, "dst_path": dst_path, "namespace": namespace}
+        for name, value in args.items():
+            if not isinstance(value, str):
+                raise TypeError(f"{name} must be str, not {type(value).__name__}")
+        notes = _Notes()
+        ctx = ffi.new_handle(notes)
+        copied = ffi.new("size_t *")
+        status = lib.cdbs_store_migrate(
+            src_path.encode("utf-8"),
+            dst_path.encode("utf-8"),
+            namespace.encode("utf-8"),
+            lib.CDBS_MIGRATE_KEEP_READABLE if keep_readable else 0,
+            lib._cdbs_take_note,
+            ctx,
+            copied,
+        )
+        if int(status) == int(lib.CDBS_E_DUPLICATE_KEYS):
+            raise DuplicateKeys(
+                f"the store holds keys more than once ({len(notes.duplicates)} values)",
+                tuple(notes.duplicates),
+            )
+        if int(status) == int(lib.CDBS_E_NOT_FOUND):
+            raise NotFound("no such store at the source")
+        if int(status) != int(lib.CDBS_OK):
+            raise _status_to_exc(status)
+        return Migration(int(copied[0]), tuple(notes.duplicates), tuple(notes.other_stores))
 
     def _check_open(self) -> Any:
         """Return the live handle or raise :class:`StoreClosed` (fail-closed)."""

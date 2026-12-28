@@ -14,6 +14,8 @@ and class only, so sensitive content never leaks into logs or tracebacks
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 
 class CdbsError(Exception):
     """Base class for every error raised across the combolite-serve C ABI.
@@ -53,8 +55,49 @@ class Again(CdbsError):
 class OldLayout(CdbsError):
     """The store was written by ABI 0.4 or earlier (``CDBS_E_OLD_LAYOUT``).
 
-    Nothing was read or changed. The store has to be migrated before this version
-    can open it.
+    Nothing was read or changed. Copy the store with
+    :meth:`combolite_serve.Store.migrate`, then open the copy.
+    """
+
+
+@dataclass(frozen=True)
+class DuplicateValue:
+    """One value of a key that an ABI 0.4 store holds more than once.
+
+    ``readable`` marks the value that ABI 0.4 returns for the key. The key is left out
+    of the ``repr``, so that it doesn't end up in logs.
+    """
+
+    key: bytes = field(repr=False)
+    value_len: int
+    value_sha256: bytes
+    readable: bool
+
+
+class DuplicateKeys(CdbsError):
+    """The store to migrate holds a key more than once (``CDBS_E_DUPLICATE_KEYS``).
+
+    Nothing was written. ``duplicates`` lists every value of every such key, a key's
+    values together and the readable one first; the message doesn't name them.
+    """
+
+    def __init__(self, message: str, duplicates: tuple[DuplicateValue, ...] = ()) -> None:
+        """Keep the duplicates beside the message."""
+        super().__init__(message)
+        self.duplicates = duplicates
+
+
+class AlreadyExists(CdbsError):
+    """Something exists at a migration's destination (``CDBS_E_EXISTS``).
+
+    It was left alone.
+    """
+
+
+class NotFound(CdbsError):
+    """There is no store to migrate at the source (``CDBS_E_NOT_FOUND``).
+
+    Looking up a missing key never raises this: it returns ``None``.
     """
 
 

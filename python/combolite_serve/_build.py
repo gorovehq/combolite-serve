@@ -45,7 +45,9 @@ ffibuilder.cdef(
         CDBS_E_BUFFER_TOO_SMALL = -6,
         CDBS_E_TOO_LARGE = -7,
         CDBS_E_OLD_LAYOUT = -8,
-        CDBS_E_INTERNAL = -9
+        CDBS_E_INTERNAL = -9,
+        CDBS_E_DUPLICATE_KEYS = -10,
+        CDBS_E_EXISTS = -11
     } cdbs_status;
 
     typedef struct cdbs_store cdbs_store;
@@ -53,6 +55,9 @@ ffibuilder.cdef(
     #define CDBS_MAX_KEY_LEN ...
     #define CDBS_MAX_VAL_LEN ...
     #define CDBS_MAX_NAMESPACE_LEN ...
+    #define CDBS_MIGRATE_KEEP_READABLE ...
+    #define CDBS_NOTE_DUPLICATE ...
+    #define CDBS_NOTE_OTHER_STORE ...
 
     cdbs_status cdbs_store_open(cdbs_store **out, const char *path,
                                 const char *namespace);
@@ -69,6 +74,21 @@ ffibuilder.cdef(
                             const uint8_t *new_val, size_t nlen);
     cdbs_status cdbs_store_refresh(cdbs_store *s);
     cdbs_status cdbs_store_close(cdbs_store *s);
+
+    typedef struct cdbs_migrate_note {
+        int kind;
+        const uint8_t *name;
+        size_t name_len;
+        size_t value_len;
+        uint8_t value_sha256[32];
+        int readable;
+    } cdbs_migrate_note;
+    typedef void (*cdbs_migrate_note_fn)(void *ctx, const cdbs_migrate_note *note);
+    cdbs_status cdbs_store_migrate(const char *src_path, const char *dst_path,
+                                   const char *namespace, unsigned flags,
+                                   cdbs_migrate_note_fn note, void *ctx,
+                                   size_t *out_copied);
+    extern "Python" void _cdbs_take_note(void *ctx, const cdbs_migrate_note *note);
     """
 )
 

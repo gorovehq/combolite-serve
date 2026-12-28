@@ -15,7 +15,7 @@ Design: `combolite-core/docs/adr/0010-async-multithreaded-serving-layer.md`.
 |---|---|---|
 | SV1 | Worker pool: POSIX pthreads, bounded job queue, fail-closed, graceful drain | done |
 | SV2 | Non-blocking submit + completion futures (poll / bounded wait) | done |
-| B0a | C ABI for key-value storage (`cdbs_abi`, now at 0.4) | done |
+| B0a | C ABI for key-value storage (`cdbs_abi`, now at 0.5) | done |
 | B0b | Synchronous Python adapter (`combolite_serve`) | done |
 | SV3 | Async I/O (io_uring/epoll + fallback) | planned |
 | SV4 | Concurrent-reader fan-out (TSan) | planned |
@@ -40,7 +40,7 @@ Design: `docs/design/sv2-completion-api.md`.
 ### `cdbs_abi` — the C ABI port (slice B0a)
 
 `include/combolite_serve/cdbs_abi.h` is the versioned, extern-C **port** over
-core `cdb_doc`: an opaque `cdbs_store` handle (no core pointer leaks),
+a core table: an opaque `cdbs_store` handle (no core pointer leaks),
 caller-owned buffers, typed `cdbs_status`, fail-closed and bounded (CWE-190
 guarded).
 
@@ -51,23 +51,57 @@ guarded).
 | `cdbs_kv_count` / `cdbs_kv_key_at` | enumerate keys (no ordering guarantee) | 0.2 |
 | `cdbs_kv_del` | delete a key | 0.3 |
 | `cdbs_kv_cas` | atomic compare-and-swap; `CDBS_E_AGAIN` means re-read and retry | 0.4 |
+| `cdbs_store_refresh` | make this handle's reads show every write committed so far | 0.5 |
+| `cdbs_store_migrate` | copy a store written by ABI 0.4 or earlier into a new one | 0.5 |
 
-Limits: keys 1–512 bytes, values up to 64 KiB, namespace labels 1–128 bytes.
+Several handles, in one process or several, may use one store. A key exists at
+most once, and writes are always checked against the others' writes. Reads can lag
+behind other handles, with no upper limit for a handle that only reads: call
+`cdbs_store_refresh` when current data matters.
+
+Limits: keys 1–512 bytes of any value, values up to 64 KiB, namespace labels 1–128
+bytes (the core currently accepts at most 64).
 The namespace is an **unauthenticated label, not a security boundary** (until
 B3).
 
-Design: `docs/design/b0a-c-abi-kv-port.md` and the records in `docs/adr/`.
+Design: `docs/design/b0a-c-abi-kv-port.md` and the records in `docs/adr/`; the
+storage layout is ADR-0014.
+
+#### Stores written by ABI 0.4 or earlier
+
+ABI 0.5 stores data differently. It refuses to open an older store
+(`CDBS_E_OLD_LAYOUT`, `OldLayout` in Python) and leaves it alone. Copy it first:
+
+```python
+from combolite_serve import DuplicateKeys, Store
+
+try:
+    print(Store.migrate("data/old", "data/new", "my-namespace"))
+except DuplicateKeys as e:
+    print(e.duplicates)  # every value's size and SHA-256
+```
+
+- Stop every program that uses the old store before you start.
+- The new store appears only once every key and value was compared with the old one.
+  The old one keeps its data, so it is your backup; it needs disk space for both.
+- Each call copies one namespace. The result names the other stores in the file.
+- Old revisions of values and the audit log are not copied.
+- Older versions could store a key twice. The migration then stops and lists the
+  values. With `keep_readable=True` it copies the value that the old version returns
+  after reopening the store; the others remain in the old store only.
+- After a crash, a folder named `<new>.migrating-…` may be left. It can be deleted.
 
 ### `combolite_serve` — the Python cffi adapter (slice B0b)
 
 `python/combolite_serve/` is a thin, **synchronous** Python package binding the
 `cdbs_abi` C ABI via **cffi (API mode)** — a compiled `_cdbs` extension linked
 against the merged shared library (ADR-0012). It exposes a typed `Store` (`open`
-/ `put` / `get` / `delete` / `keys` / `cas` / `close`, `bytes` keys and values,
+/ `put` / `get` / `delete` / `keys` / `cas` / `refresh` / `migrate` / `close`, `bytes` keys and values,
 context-manager usable; one `Store` per thread) that maps every `cdbs_status` to
 a precise typed outcome: a value, `None` (not found), a `bool` (`delete`:
 existed; `cas`: swapped), or a typed exception (`CdbsError` and its subclasses
-`InvalidArg` / `NoMem` / `TooLarge` / `Shutdown` / `Again` / `StoreClosed`). The
+`InvalidArg` / `NoMem` / `TooLarge` / `Shutdown` / `Again` / `Internal` /
+`OldLayout` / `DuplicateKeys` / `AlreadyExists` / `NotFound` / `StoreClosed`). The
 opaque handle is never dereferenced in Python; inputs are validated/bounded
 before crossing the FFI. The asyncio bridge is a later slice (B4).
 

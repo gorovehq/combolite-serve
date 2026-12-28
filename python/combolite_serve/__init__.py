@@ -13,23 +13,32 @@ from __future__ import annotations
 
 from combolite_serve.errors import (
     Again,
+    AlreadyExists,
     CdbsError,
+    DuplicateKeys,
+    DuplicateValue,
     Internal,
     InvalidArg,
     NoMem,
+    NotFound,
     OldLayout,
     Shutdown,
     StoreClosed,
     TooLarge,
 )
-from combolite_serve.store import Store
+from combolite_serve.store import Migration, Store
 
 __all__ = [
     "Again",
+    "AlreadyExists",
     "CdbsError",
+    "DuplicateKeys",
+    "DuplicateValue",
     "Internal",
     "InvalidArg",
+    "Migration",
     "NoMem",
+    "NotFound",
     "OldLayout",
     "Shutdown",
     "Store",

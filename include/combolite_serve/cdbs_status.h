@@ -31,7 +31,9 @@ typedef enum cdbs_status {
     CDBS_E_BUFFER_TOO_SMALL = -6, /* B0a: get buf < stored value; *out_len = needed, nothing copied */
     CDBS_E_TOO_LARGE = -7,        /* B0a: a length exceeds its CDBS_MAX_* bound; nothing stored */
     CDBS_E_OLD_LAYOUT = -8,       /* ABI 0.5: the store was written by ABI 0.4 or earlier */
-    CDBS_E_INTERNAL = -9          /* ABI 0.5: an unexpected core failure (I/O, damage, ...) */
+    CDBS_E_INTERNAL = -9,         /* ABI 0.5: an unexpected core failure (I/O, damage, ...) */
+    CDBS_E_DUPLICATE_KEYS = -10,  /* ABI 0.5: the store to migrate holds a key more than once */
+    CDBS_E_EXISTS = -11           /* ABI 0.5: the destination of a migration already exists */
 } cdbs_status;
 
 #ifdef __cplusplus

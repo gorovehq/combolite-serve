@@ -166,6 +166,15 @@ if(NOT CDBS_ABI_CHAOS)
   add_test(NAME test_kv_layout COMMAND test_kv_layout)
 endif()
 
+# Copying ABI 0.4 stores into the current layout. Includes src/cdbs_abi.c.
+add_executable(test_kv_migrate tests/test_kv_migrate.c)
+target_include_directories(test_kv_migrate PRIVATE include ${CDBS_CORE_SRC} ${CDBS_CORE_INC})
+target_compile_options(test_kv_migrate PRIVATE ${CDBS_WARNINGS_CORE})
+target_link_libraries(test_kv_migrate PRIVATE combolite Threads::Threads)
+if(NOT CDBS_ABI_CHAOS)
+  add_test(NAME test_kv_migrate COMMAND test_kv_migrate)
+endif()
+
 # The compare-and-swap race, made deterministic: the ABI source is compiled into
 # the test with cdb_tx_begin renamed, so the test can act just before it.
 add_executable(test_cas_race tests/test_cas_race.c src/cdbs_abi.c)
