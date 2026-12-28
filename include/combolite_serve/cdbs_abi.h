@@ -94,7 +94,7 @@ typedef struct cdbs_store cdbs_store;
  *                        Also: the namespace names a store that is not a
  *                        key-value store.
  *   CDBS_E_OLD_LAYOUT    the store was written by ABI 0.4 or earlier. Nothing was
- *                        read or changed; it has to be migrated first.
+ *                        read or changed; copy it with cdbs_store_migrate first.
  *   CDBS_E_AGAIN         other processes kept the database busy; try again.
  *   CDBS_E_NOMEM         an allocation failed.
  *   CDBS_E_INTERNAL      the core open failed (such as a missing directory). */
@@ -212,6 +212,64 @@ cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const ui
  * can wait for other processes, for seconds at worst. Call it when current data
  * matters, not before every read. Added in ABI 0.5 (serve#25). */
 cdbs_status cdbs_store_refresh(cdbs_store *s);
+
+/* ------------------------------------------------- migration from ABI 0.4 */
+
+/* cdbs_store_migrate option: when a key is stored more than once, copy the value
+ * that ABI 0.4 returns for it after a reopen, instead of stopping. */
+#define CDBS_MIGRATE_KEEP_READABLE 0x1u
+
+#define CDBS_NOTE_DUPLICATE 1   /* one value of a key that is stored more than once */
+#define CDBS_NOTE_OTHER_STORE 2 /* another store in the source file; it is not copied */
+
+/* What a migration has to tell its caller. Valid only during the callback. */
+typedef struct cdbs_migrate_note {
+    int kind;                 /* CDBS_NOTE_* */
+    const uint8_t *name;      /* the key, or the other store's name */
+    size_t name_len;
+    size_t value_len;         /* duplicates: the value's length ... */
+    uint8_t value_sha256[32]; /* ... and SHA-256 */
+    int readable;             /* duplicates: 1 for the value ABI 0.4 returns */
+} cdbs_migrate_note;
+
+typedef void (*cdbs_migrate_note_fn)(void *ctx, const cdbs_migrate_note *note);
+
+/* Copies the key-value store `namespace` that ABI 0.4 or earlier wrote at
+ * `src_path` into a new store at `dst_path`, in the current layout. Both are base
+ * paths as for cdbs_store_open. Close every handle on the source first, in every
+ * process: ABI 0.4 programs must not write to it any more.
+ *
+ * The copy is made in a temporary folder `<dst_path>.migrating-XXXXXX`, reopened,
+ * and compared with the source, every key and every value. Only then does it
+ * appear at `dst_path`, in one step. After a failure `dst_path` does not exist;
+ * after a crash the temporary folder may be left, and can be deleted.
+ *
+ * The source's data is never changed, so it can be kept as a backup, and ABI 0.4
+ * can still open it. Opening it does the core's usual bookkeeping (and recovery,
+ * after a crash), so the file's bytes do change. Only current values are copied:
+ * old revisions and the audit log stay in the source.
+ *
+ * `flags` is 0 or CDBS_MIGRATE_*. `note` may be NULL; otherwise it is called,
+ * before anything is written, for each other store in the source file and for each
+ * value of each duplicate key (a key's values follow each other, the readable one
+ * first). `out_copied` may be NULL; otherwise it receives the number of keys copied
+ * (0 on any error). Returns:
+ *   CDBS_OK                the copy is complete, checked and in place.
+ *   CDBS_E_INVALID_ARG     a NULL path or namespace, an empty namespace, or an
+ *                          unknown flag. Also: the source store is not one that
+ *                          ABI 0.4 wrote (it may have been migrated already).
+ *   CDBS_E_TOO_LARGE       the namespace or `dst_path` is too long.
+ *   CDBS_E_NOT_FOUND       there is no source file, or no such namespace in it.
+ *   CDBS_E_EXISTS          something exists at `dst_path`; it is left alone.
+ *   CDBS_E_DUPLICATE_KEYS  a key is stored more than once, and `flags` doesn't say
+ *                          to keep the readable value. Every such key was noted.
+ *   CDBS_E_AGAIN           the source is open elsewhere, or changed meanwhile.
+ *   CDBS_E_NOMEM           an allocation failed.
+ *   CDBS_E_INTERNAL        a read, write or comparison failed.
+ * Added in ABI 0.5 (serve#24, serve#25). */
+cdbs_status cdbs_store_migrate(const char *src_path, const char *dst_path, const char *namespace,
+                               unsigned flags, cdbs_migrate_note_fn note, void *ctx,
+                               size_t *out_copied);
 
 /* Closes `s`, releasing every owned resource exactly once. Returns CDBS_OK on a
  * live handle. CDBS_E_INVALID_ARG on NULL (the guarded misuse path): after a
