@@ -42,10 +42,13 @@
 #define CDBS_STORE_MAGIC_LIVE 0x43425341u /* "CBSA" */
 #define CDBS_STORE_MAGIC_DEAD 0xDEAD0B0Au
 
-/* The document field id under which a KV value is stored, and the most keys one
- * store tracks in B0a (bounded; a new key past this is CDBS_E_NOMEM, nothing
- * stored). */
+/* The document field ids for a KV pair, and the most keys one store tracks in
+ * B0a (bounded; a new key past this is CDBS_E_NOMEM, nothing stored). The value
+ * is field 1; the key rides the body as binary field 2 (issue #24) so a key of
+ * any bytes is stored verbatim, rather than as the document summary which the
+ * core requires to be valid UTF-8. */
 #define CDBS_DOC_FIELD_VALUE 1u
+#define CDBS_DOC_FIELD_KEY   2u
 #define CDBS_MAX_KEYS ((size_t)4096u)
 
 /* Fixed page-size class for the composed core db (4 KiB). */
@@ -120,6 +123,8 @@ static cdbs_status map_core_status(cdb_status st)
         return CDBS_E_NOT_FOUND;
     case CDB_E_BUFFER_TOO_SMALL:
         return CDBS_E_BUFFER_TOO_SMALL;
+    case CDB_E_INVALID_ARG:
+        return CDBS_E_INVALID_ARG; /* a rejected argument, not an internal failure (issue #24) */
     default:
         return CDBS_E_NOMEM;
     }
@@ -171,10 +176,12 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
     /* The catalog index needs at least this many work entries for the page size
      * (cdb_index setup rejects a smaller cap, CDB_E_INVALID_ARG). */
     const size_t cat_entries_cap = cdb_index_entries_needed(page);
-    /* doc_max: largest document body. A body is {1: binary(value)}, so it is the
-     * value plus a small, fixed envelope; 1 KiB of headroom covers the object +
-     * directory + binary tag/length overhead for any value up to CDBS_MAX_VAL_LEN. */
-    const size_t doc_max = CDBS_MAX_VAL_LEN + 1024u;
+    /* doc_max: largest document body. A body is {1: binary(value), 2: binary(key)}
+     * (issue #24: the key rides the body, not the summary), so it is the value
+     * plus the key plus a small, fixed envelope; 1 KiB of headroom covers the
+     * object + directory + per-field binary tag/length overhead for a value up to
+     * CDBS_MAX_VAL_LEN and a key up to CDBS_MAX_KEY_LEN. */
+    const size_t doc_max = CDBS_MAX_VAL_LEN + CDBS_MAX_KEY_LEN + 1024u;
     size_t arena_size;
     size_t record_sz;
     size_t cat_work_sz;
@@ -236,8 +243,10 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
 
 /* Opens the core db at `path` and finds-or-creates the document pool `ns`. */
 /* Rebuilds the in-handle key index from the store's persisted documents on open
- * (issue #14). Each live document carries its KV key as its summary; walking the
- * committed live entries in entry order and reading each summary restores the
+ * (issue #14). Each live document carries its KV key as binary field 2 of its
+ * body (issue #24); a document written before #24 carries the key as its summary
+ * instead, so the rebuild reads field 2 when present and falls back to the summary
+ * otherwise. Walking the committed live entries in entry order restores the
  * key->entry mapping that put/cas/del maintain on a live handle, so a store
  * written, closed and reopened reads back its committed data instead of empty.
  *
@@ -262,6 +271,11 @@ static cdbs_status store_rehydrate_index(cdbs_store *s)
         size_t klen = 0u;
         size_t blen = 0u;
         uint8_t *key_copy;
+        cdb_value doc;
+        cdb_value kf;
+        int have_kf = 0;
+        const uint8_t *keysrc;
+        size_t keylen;
 
         st = cdb_doc_next_live(&s->db, s->store_id, after, &entry, &done);
         if (st != CDB_OK)
@@ -269,22 +283,40 @@ static cdbs_status store_rehydrate_index(cdbs_store *s)
         if (done)
             break;
 
-        /* The body is discarded (reads go through cdb_doc_get later); we need only
-         * the summary, which holds the KV key. A key longer than the buffer is a
-         * corrupt/foreign store -> CDB_E_BUFFER_TOO_SMALL -> fail closed. */
+        /* Fetch the body (which holds the key as binary field 2, issue #24) and the
+         * summary (the pre-#24 key, the fallback). A summary longer than keybuf is a
+         * corrupt/foreign store -> CDB_E_BUFFER_TOO_SMALL -> fail closed. The body is
+         * otherwise unused here (reads go through cdb_doc_get later). */
         st = cdb_doc_get(&s->db, s->store_id, entry, 0u, s->dec_buf, s->dec_cap, &blen,
                          (char *)keybuf, sizeof keybuf, &klen, NULL);
         if (st != CDB_OK)
             return map_core_status(st);
 
+        if (cdb_value_read(s->dec_buf, blen, CDB_ORDER_LITTLE, &doc) == CDB_OK &&
+            doc.type == CDB_TYPE_OBJECT &&
+            cdb_value_object_get(&doc, CDB_ORDER_LITTLE, CDBS_DOC_FIELD_KEY, &kf, &have_kf) ==
+                CDB_OK &&
+            have_kf && kf.type == CDB_TYPE_BINARY) {
+            keysrc = kf.payload; /* key from field 2 (points into s->dec_buf) */
+            keylen = kf.payload_len;
+        } else {
+            keysrc = keybuf; /* pre-#24 document: the key is the summary */
+            keylen = klen;
+        }
+
+        /* A key past the contract bound is a corrupt/foreign store -> fail closed,
+         * never an over-long index entry (CWE-190/-125 defense). */
+        if (keylen > CDBS_MAX_KEY_LEN)
+            return CDBS_E_NOMEM;
+
         if (s->index_count >= CDBS_MAX_KEYS)
             return CDBS_E_NOMEM; /* fail-closed: never a truncated index */
-        key_copy = malloc(klen != 0u ? klen : 1u);
+        key_copy = malloc(keylen != 0u ? keylen : 1u);
         if (key_copy == NULL)
             return CDBS_E_NOMEM;
-        memcpy(key_copy, keybuf, klen);
+        memcpy(key_copy, keysrc, keylen);
         s->index[s->index_count].key = key_copy;
-        s->index[s->index_count].klen = klen;
+        s->index[s->index_count].klen = keylen;
         s->index[s->index_count].entry = entry;
         s->index_count++;
 
@@ -393,17 +425,24 @@ static int index_find(const cdbs_store *s, const uint8_t *key, size_t klen, size
     return 0;
 }
 
-/* Encodes {1: binary(val[0..vlen))} into s->enc_buf; sets *body_len. */
-static cdbs_status encode_value(cdbs_store *s, const uint8_t *val, size_t vlen, size_t *body_len)
+/* Encodes {1: binary(val[0..vlen)), 2: binary(key[0..klen))} into s->enc_buf and
+ * sets *body_len. The KV key rides the body as field 2 (issue #24) so a key of any
+ * bytes is stored verbatim; store_rehydrate_index() reads it back on reopen. Field
+ * ids are written in strictly increasing order (1 then 2), as the canonical object
+ * encoding requires. */
+static cdbs_status encode_body(cdbs_store *s, const uint8_t *key, size_t klen, const uint8_t *val,
+                               size_t vlen, size_t *body_len)
 {
     cdb_value_writer w;
     cdb_value_writer_init(&w, s->enc_buf, s->enc_cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
     cdb_value_begin_object(&w);
     cdb_value_field(&w, CDBS_DOC_FIELD_VALUE);
     cdb_value_write_binary(&w, val, vlen);
+    cdb_value_field(&w, CDBS_DOC_FIELD_KEY);
+    cdb_value_write_binary(&w, key, klen);
     cdb_value_end_object(&w);
     if (w.error != CDB_OK)
-        return CDBS_E_NOMEM; /* enc_buf is sized for CDBS_MAX_VAL_LEN; a failure is internal */
+        return CDBS_E_NOMEM; /* enc_buf is sized for value + key; a failure is internal */
     *body_len = cdb_value_writer_len(&w);
     return CDBS_OK;
 }
@@ -412,15 +451,14 @@ static cdbs_status encode_value(cdbs_store *s, const uint8_t *val, size_t vlen, 
  * For a new key, `entry_in` is ignored and the fresh entry is returned via
  * *entry_out; for an existing key, replaces entry_in.
  *
- * On insert the KV key is stored as the document's SUMMARY (metadata), so the
- * key->entry mapping survives on disk and store_rehydrate_index() can rebuild
- * the in-handle index on reopen (issue #14). The summary is binary-safe (an
- * explicit length, not NUL-terminated) and a key is bounded by CDBS_MAX_KEY_LEN,
- * so it always fits the revision page. A replace passes no summary, which keeps
- * the original key (cdb_doc_replace semantics). */
-static cdbs_status commit_doc(cdbs_store *s, int is_new, uint64_t entry_in, const char *key_summary,
-                             size_t key_summary_len, const uint8_t *body, size_t body_len,
-                             uint64_t *entry_out)
+ * The KV key is NOT stored as the summary: it rides the document body as binary
+ * field 2 (encode_body, issue #24), so a key of any bytes survives — the core
+ * requires a summary to be valid UTF-8 and rejects a binary one with
+ * CDB_E_INVALID_ARG. Both insert and replace therefore pass no summary, and
+ * store_rehydrate_index() recovers the key from the body on reopen (with a summary
+ * fallback for documents written before #24). */
+static cdbs_status commit_doc(cdbs_store *s, int is_new, uint64_t entry_in, const uint8_t *body,
+                             size_t body_len, uint64_t *entry_out)
 {
     cdb_status st;
     uint64_t entry = entry_in;
@@ -430,8 +468,7 @@ static cdbs_status commit_doc(cdbs_store *s, int is_new, uint64_t entry_in, cons
         return CDBS_E_NOMEM;
 
     if (is_new)
-        st = cdb_doc_insert(&s->db, s->store_id, key_summary, key_summary_len, body, body_len,
-                            &entry);
+        st = cdb_doc_insert(&s->db, s->store_id, NULL, 0, body, body_len, &entry);
     else
         st = cdb_doc_replace(&s->db, s->store_id, entry_in, NULL, 0, body, body_len);
 
@@ -483,14 +520,13 @@ cdbs_status cdbs_kv_put(cdbs_store *s, const uint8_t *key, size_t klen, const ui
         memcpy(key_copy, key, klen);
     }
 
-    rc = encode_value(s, val, vlen, &body_len);
+    rc = encode_body(s, key, klen, val, vlen, &body_len);
     if (rc != CDBS_OK) {
         free(key_copy);
         return rc;
     }
 
-    rc = commit_doc(s, !found, found ? s->index[pos].entry : 0u, (const char *)key, klen,
-                    s->enc_buf, body_len, &entry);
+    rc = commit_doc(s, !found, found ? s->index[pos].entry : 0u, s->enc_buf, body_len, &entry);
     if (rc != CDBS_OK) {
         free(key_copy);
         return rc;
@@ -667,8 +703,9 @@ cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const ui
         return CDBS_E_NOT_FOUND;
 
     /* Encode first: it needs no transaction, and dec_buf (current) and enc_buf
-     * (new) are distinct. */
-    rc = encode_value(s, new_val, nlen, &body_len);
+     * (new) are distinct. The body carries the key as field 2 (issue #24), so the
+     * swapped-in body re-stores it verbatim. */
+    rc = encode_body(s, key, klen, new_val, nlen, &body_len);
     if (rc != CDBS_OK)
         return rc;
 
@@ -705,7 +742,7 @@ cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const ui
     goto abort_tx;
 #endif
 
-    /* A replace without a summary keeps the stored key. */
+    /* Replace passes no summary; the key rides the new body as field 2 (issue #24). */
     st = cdb_doc_replace(&s->db, s->store_id, s->index[pos].entry, NULL, 0, s->enc_buf, body_len);
     if (st != CDB_OK) {
         rc = cas_status(st);

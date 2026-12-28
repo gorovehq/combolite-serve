@@ -52,7 +52,8 @@ guarded).
 | `cdbs_kv_del` | delete a key | 0.3 |
 | `cdbs_kv_cas` | atomic compare-and-swap; `CDBS_E_AGAIN` means re-read and retry | 0.4 |
 
-Limits: keys 1–512 bytes, values up to 64 KiB, namespace labels 1–128 bytes.
+Limits: keys 1–512 bytes (any bytes, including NUL and non-UTF-8), values up to
+64 KiB, namespace labels 1–128 bytes.
 The namespace is an **unauthenticated label, not a security boundary** (until
 B3).
 

@@ -85,7 +85,8 @@ cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *name
 
 /* Stores `val` (vlen bytes) under `key` (klen bytes); a second put on the same
  * key replaces the prior value (upsert). key/val are copied; neither pointer is
- * retained. Returns:
+ * retained. A key may hold any bytes, including NUL and non-UTF-8 sequences
+ * (issue #24). Returns:
  *   CDBS_OK              stored.
  *   CDBS_E_INVALID_ARG   s / key / val NULL, or klen == 0.
  *   CDBS_E_TOO_LARGE     klen > CDBS_MAX_KEY_LEN or vlen > CDBS_MAX_VAL_LEN
