@@ -43,7 +43,9 @@ ffibuilder.cdef(
         CDBS_E_AGAIN = -4,
         CDBS_E_NOT_FOUND = -5,
         CDBS_E_BUFFER_TOO_SMALL = -6,
-        CDBS_E_TOO_LARGE = -7
+        CDBS_E_TOO_LARGE = -7,
+        CDBS_E_OLD_LAYOUT = -8,
+        CDBS_E_INTERNAL = -9
     } cdbs_status;
 
     typedef struct cdbs_store cdbs_store;
@@ -65,6 +67,7 @@ ffibuilder.cdef(
     cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen,
                             const uint8_t *expected, size_t elen,
                             const uint8_t *new_val, size_t nlen);
+    cdbs_status cdbs_store_refresh(cdbs_store *s);
     cdbs_status cdbs_store_close(cdbs_store *s);
     """
 )

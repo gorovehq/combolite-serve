@@ -21,8 +21,10 @@ from combolite_serve._cdbs import ffi, lib
 from combolite_serve.errors import (
     Again,
     CdbsError,
+    Internal,
     InvalidArg,
     NoMem,
+    OldLayout,
     Shutdown,
     StoreClosed,
     TooLarge,
@@ -43,6 +45,8 @@ _STATUS_EXC: dict[int, type[CdbsError]] = {
     int(lib.CDBS_E_SHUTDOWN): Shutdown,
     int(lib.CDBS_E_AGAIN): Again,
     int(lib.CDBS_E_TOO_LARGE): TooLarge,
+    int(lib.CDBS_E_OLD_LAYOUT): OldLayout,
+    int(lib.CDBS_E_INTERNAL): Internal,
 }
 
 
@@ -71,8 +75,14 @@ class Store:
     """A synchronous KV store bound to the combolite-serve C ABI.
 
     Open with :meth:`open` (also usable as a context manager). Keys and values
-    are ``bytes``. Not thread-safe: one ``Store`` per thread (the async/shared
-    model is a later slice).
+    are ``bytes``; a key may hold any bytes. Not thread-safe: one ``Store`` per
+    thread (the async/shared model is a later slice).
+
+    Several ``Store`` objects, in one process or several, may use one store.
+    Writes are always checked against the others' writes. Reads (:meth:`get`,
+    :meth:`keys`) can lag behind them, with no upper limit for a ``Store`` that
+    only reads. Call :meth:`refresh` to catch up, and :meth:`cas` to change a
+    value only if it is still the one that was read.
     """
 
     __slots__ = ("_s",)
@@ -87,7 +97,7 @@ class Store:
 
         ``path`` is a filesystem base path whose parent directory must exist;
         ``namespace`` is an (unauthenticated, B0b) label naming the core
-        document pool. Raises a typed :mod:`combolite_serve.errors` exception on
+        table. Raises a typed :mod:`combolite_serve.errors` exception on
         failure.
         """
         if not isinstance(path, str):
@@ -209,14 +219,26 @@ class Store:
             return False
         raise _status_to_exc(status)
 
+    def refresh(self) -> None:
+        """Bring this store up to date with every other handle's writes (ABI 0.5).
+
+        Afterwards, reads show everything committed before this call began. It writes to disk and
+        can wait for other processes, so call it when current data matters, not before every read.
+        Raises :class:`~combolite_serve.errors.Again` if other processes kept the store busy; the
+        call may then be repeated.
+        """
+        handle = self._check_open()
+        status = lib.cdbs_store_refresh(handle)
+        if int(status) != int(lib.CDBS_OK):
+            raise _status_to_exc(status)
+
     def keys(self) -> list[bytes]:
         """Return every key currently stored (the enumeration primitive, ABI 0.2 / #10).
 
         Walks ``cdbs_kv_count`` + ``cdbs_kv_key_at`` over one reused buffer (keys are bounded by
-        ``CDBS_MAX_KEY_LEN``, so no grow-and-retry is needed). The result is a **snapshot**:
-        consistent only while the handle is not mutated concurrently (a concurrent put/delete shifts
-        the enumeration) — the jev-storage ``DocStorePort.query`` path serializes the handle. Order
-        is the store's internal order (unspecified); callers filter/sort.
+        ``CDBS_MAX_KEY_LEN``, so no grow-and-retry is needed). The result is a **snapshot** taken at
+        the start of the call; it reads the whole store. The order is unspecified; callers
+        filter/sort.
         """
         handle = self._check_open()
         out_count = ffi.new("size_t *")
@@ -229,8 +251,6 @@ class Store:
         buf = ffi.new("uint8_t[]", cap)
         for i in range(int(out_count[0])):
             st = lib.cdbs_kv_key_at(handle, i, buf, cap, out_klen)
-            if int(st) == int(lib.CDBS_E_NOT_FOUND):
-                break  # the store shrank under us (concurrent delete): stop at the snapshot edge
             if int(st) != int(lib.CDBS_OK):
                 raise _status_to_exc(st)
             out.append(bytes(ffi.buffer(buf, int(out_klen[0]))))

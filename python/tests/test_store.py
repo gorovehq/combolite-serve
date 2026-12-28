@@ -15,8 +15,10 @@ import pytest
 from combolite_serve import (
     Again,
     CdbsError,
+    Internal,
     InvalidArg,
     NoMem,
+    OldLayout,
     Shutdown,
     Store,
     StoreClosed,
@@ -156,6 +158,8 @@ def test_status_codes_map_to_typed_outcomes() -> None:
     assert isinstance(_status_to_exc(lib.CDBS_E_SHUTDOWN), Shutdown)
     assert isinstance(_status_to_exc(lib.CDBS_E_AGAIN), Again)
     assert isinstance(_status_to_exc(lib.CDBS_E_TOO_LARGE), TooLarge)
+    assert isinstance(_status_to_exc(lib.CDBS_E_OLD_LAYOUT), OldLayout)
+    assert isinstance(_status_to_exc(lib.CDBS_E_INTERNAL), Internal)
     # An unrecognized / future status falls back to the base, never a bare int.
     unknown = _status_to_exc(-999)
     assert isinstance(unknown, CdbsError)
@@ -240,6 +244,46 @@ def test_keys_round_trips_a_max_length_key(store: Store) -> None:
     assert store.keys() == [big]
 
 
+def test_two_open_stores_keep_one_copy_of_a_new_key(tmp_path: Path) -> None:
+    """serve#25: two stores add the same new key; the later put wins, nothing is doubled."""
+    path = str(tmp_path / "shared")
+    with Store.open(path, "ns") as a, Store.open(path, "ns") as b:
+        a.put(b"k", b"A")
+        b.put(b"k", b"B")
+    with Store.open(path, "ns") as s:
+        assert s.keys() == [b"k"]
+        assert s.get(b"k") == b"B"
+
+
+def test_refresh_shows_another_stores_writes(tmp_path: Path) -> None:
+    """After refresh(), a store that only reads sees the other store's put and delete."""
+    path = str(tmp_path / "shared")
+    with Store.open(path, "ns") as reader, Store.open(path, "ns") as writer:
+        writer.put(b"k", b"1")
+        reader.refresh()
+        assert reader.get(b"k") == b"1"
+        assert reader.keys() == [b"k"]
+        writer.delete(b"k")
+        reader.refresh()
+        assert reader.get(b"k") is None
+
+
+def test_refresh_on_closed_store_raises(store: Store) -> None:
+    """refresh() on a closed handle fails closed (StoreClosed)."""
+    store.close()
+    with pytest.raises(StoreClosed):
+        store.refresh()
+
+
+@pytest.mark.parametrize("key", [b"\xff\xfe\x80", b"\x00", b"\x00" * 512, b"\xc3\x28"])
+def test_key_may_hold_any_bytes(store: Store, key: bytes) -> None:
+    """serve#24: a key that isn't UTF-8 is stored, read, listed and deleted exactly."""
+    store.put(key, b"v")
+    assert store.get(key) == b"v"
+    assert store.keys() == [key]
+    assert store.delete(key) is True
+
+
 def test_keys_on_closed_store_raises(store: Store) -> None:
     """keys() on a closed handle fails closed (StoreClosed), like every other op."""
     store.close()
@@ -264,7 +308,7 @@ def test_delete_absent_is_idempotent_false(store: Store) -> None:
 
 
 def test_delete_keeps_other_keys(store: Store) -> None:
-    """Deleting one key leaves the others readable (the in-handle index shift is correct)."""
+    """Deleting one key leaves the others readable (only its own row goes)."""
     store.put(b"a", b"1")
     store.put(b"b", b"2")
     store.put(b"c", b"3")

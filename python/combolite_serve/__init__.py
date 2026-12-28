@@ -14,8 +14,10 @@ from __future__ import annotations
 from combolite_serve.errors import (
     Again,
     CdbsError,
+    Internal,
     InvalidArg,
     NoMem,
+    OldLayout,
     Shutdown,
     StoreClosed,
     TooLarge,
@@ -25,8 +27,10 @@ from combolite_serve.store import Store
 __all__ = [
     "Again",
     "CdbsError",
+    "Internal",
     "InvalidArg",
     "NoMem",
+    "OldLayout",
     "Shutdown",
     "Store",
     "StoreClosed",
