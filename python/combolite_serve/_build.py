@@ -43,7 +43,9 @@ ffibuilder.cdef(
         CDBS_E_AGAIN = -4,
         CDBS_E_NOT_FOUND = -5,
         CDBS_E_BUFFER_TOO_SMALL = -6,
-        CDBS_E_TOO_LARGE = -7
+        CDBS_E_TOO_LARGE = -7,
+        CDBS_E_OLD_LAYOUT = -8,
+        CDBS_E_INTERNAL = -9
     } cdbs_status;
 
     typedef struct cdbs_store cdbs_store;

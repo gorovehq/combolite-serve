@@ -414,7 +414,7 @@ static void test_scan_count_and_key_at(void)
     cdbs_store_close(s);
 }
 
-/* ABI 0.3 delete (#10): cdbs_kv_del removes a key from core + the in-handle index. */
+/* ABI 0.3 delete (#10): cdbs_kv_del removes a key. */
 static void test_delete_removes_key(void)
 {
     char dir[256];
@@ -436,7 +436,7 @@ static void test_delete_removes_key(void)
           "k0 gone from get after del (RED under CDBS_ABI_CHAOS)");
     check(cdbs_kv_count(s, &count) == CDBS_OK && count == 1u, "count drops to 1 after del");
 
-    /* the survivor is still readable (the tail shift kept it intact). */
+    /* the survivor is still readable (only k0's row went). */
     check(cdbs_kv_get(s, k1, sizeof k1, buf, sizeof buf, &out_len) == CDBS_OK &&
               out_len == sizeof v,
           "survivor k1 still readable after deleting k0");
@@ -505,10 +505,8 @@ static void test_cas_atomic_swap(void)
 }
 
 /* Issue #14: a store written, closed and reopened at the same path+namespace
- * must read back its committed data. The in-handle key index is rebuilt from the
- * persisted document summaries on open; before the fix (or under CDBS_ABI_CHAOS,
- * which skips the rebuild) the reopened handle reads empty -> these checks RED. */
-static void test_reopen_persists_index(void)
+ * must read back its committed data. */
+static void test_reopen_persists_data(void)
 {
     char dir[300];
     char base[320];
@@ -532,11 +530,11 @@ static void test_reopen_persists_index(void)
     check(cdbs_store_open(&s2, base, "tenant_a") == CDBS_OK && s2 != NULL, "reopen: open OK");
 
     check(cdbs_kv_count(s2, &count) == CDBS_OK && count == 2u,
-          "reopen: index rehydrated to 2 keys (RED without rehydrate)");
+          "reopen: both keys are there");
 
     memset(buf, 0xAA, sizeof buf);
     check(cdbs_kv_get(s2, k1, sizeof k1, buf, sizeof buf, &out_len) == CDBS_OK,
-          "reopen: get k1 OK (RED without rehydrate)");
+          "reopen: get k1 OK");
     check(out_len == sizeof v1 && memcmp(buf, v1, sizeof v1) == 0, "reopen: k1 value byte-exact");
 
     memset(buf, 0xAA, sizeof buf);
@@ -544,7 +542,7 @@ static void test_reopen_persists_index(void)
           "reopen: get k2 OK");
     check(out_len == sizeof v2 && memcmp(buf, v2, sizeof v2) == 0, "reopen: k2 value byte-exact");
 
-    /* A write on the reopened handle updates the rehydrated entry (not a stray
+    /* A write on the reopened handle updates the existing row (not a stray
      * duplicate): replace k1, reopen again, and confirm the new value + count. */
     check(cdbs_kv_put(s2, k1, sizeof k1, v3, sizeof v3) == CDBS_OK, "reopen: replace k1 OK");
     check(cdbs_store_close(s2) == CDBS_OK, "reopen: close second handle OK");
@@ -693,7 +691,7 @@ int main(void)
     test_cas_atomic_swap();
     test_cas_sees_other_process();
     test_cas_no_lost_update();
-    test_reopen_persists_index();
+    test_reopen_persists_data();
     test_partial_open_failure_no_leak();
 
     if (g_failures != 0) {

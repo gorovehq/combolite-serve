@@ -149,6 +149,23 @@ target_link_options(test_abi PRIVATE ${CDBS_COV_FLAGS})
 target_link_libraries(test_abi PRIVATE cdbs_abi)
 add_test(NAME test_abi COMMAND test_abi)
 
+# One store used through several handles and processes (serve#24, serve#25).
+add_executable(test_kv_shared tests/test_kv_shared.c)
+target_compile_options(test_kv_shared PRIVATE ${CDBS_WARNINGS})
+target_link_libraries(test_kv_shared PRIVATE cdbs_abi)
+if(NOT CDBS_ABI_CHAOS)
+  add_test(NAME test_kv_shared COMMAND test_kv_shared)
+endif()
+
+# Stores the current ABI did not write, and damaged ones. Includes src/cdbs_abi.c.
+add_executable(test_kv_layout tests/test_kv_layout.c)
+target_include_directories(test_kv_layout PRIVATE include ${CDBS_CORE_SRC} ${CDBS_CORE_INC})
+target_compile_options(test_kv_layout PRIVATE ${CDBS_WARNINGS_CORE})
+target_link_libraries(test_kv_layout PRIVATE combolite Threads::Threads)
+if(NOT CDBS_ABI_CHAOS)
+  add_test(NAME test_kv_layout COMMAND test_kv_layout)
+endif()
+
 # The compare-and-swap race, made deterministic: the ABI source is compiled into
 # the test with cdb_tx_begin renamed, so the test can act just before it.
 add_executable(test_cas_race tests/test_cas_race.c src/cdbs_abi.c)

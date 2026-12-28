@@ -28,7 +28,7 @@ class InvalidArg(CdbsError):
 
 
 class NoMem(CdbsError):
-    """An allocation or core write failed (``CDBS_E_NOMEM``)."""
+    """An allocation failed (``CDBS_E_NOMEM``)."""
 
 
 class TooLarge(CdbsError):
@@ -44,9 +44,25 @@ class Shutdown(CdbsError):
 
 
 class Again(CdbsError):
-    """A bounded queue was full (``CDBS_E_AGAIN``).
+    """Other processes kept winning or kept the store busy (``CDBS_E_AGAIN``).
 
-    Defensive: not expected on the synchronous KV path (see ``Shutdown``).
+    Nothing was changed, and the call may be repeated.
+    """
+
+
+class OldLayout(CdbsError):
+    """The store was written by ABI 0.4 or earlier (``CDBS_E_OLD_LAYOUT``).
+
+    Nothing was read or changed. The store has to be migrated before this version
+    can open it.
+    """
+
+
+class Internal(CdbsError):
+    """The core reported an unexpected failure (``CDBS_E_INTERNAL``).
+
+    Examples are an I/O error, a missing directory or a damaged row. After a failed
+    write, the change may still have been stored.
     """
 
 

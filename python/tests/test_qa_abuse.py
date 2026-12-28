@@ -15,8 +15,10 @@ import pytest
 from combolite_serve import (
     Again,
     CdbsError,
+    Internal,
     InvalidArg,
     NoMem,
+    OldLayout,
     Shutdown,
     Store,
     StoreClosed,
@@ -98,8 +100,8 @@ def test_context_manager_closes_on_exception(tmp_path: Path) -> None:
 
 
 def test_open_missing_parent_dir_is_typed(tmp_path: Path) -> None:
-    """Opening under a non-existent parent dir fails typed (NoMem), not a crash."""
-    with pytest.raises(CdbsError):
+    """Opening under a non-existent parent dir fails typed (Internal), not a crash."""
+    with pytest.raises(Internal):
         Store.open(str(tmp_path / "does-not-exist" / "db"), "ns")
 
 
@@ -125,6 +127,8 @@ def test_every_error_status_maps_to_a_precise_type() -> None:
     assert isinstance(_status_to_exc(lib.CDBS_E_SHUTDOWN), Shutdown)
     assert isinstance(_status_to_exc(lib.CDBS_E_AGAIN), Again)
     assert isinstance(_status_to_exc(lib.CDBS_E_TOO_LARGE), TooLarge)
+    assert isinstance(_status_to_exc(lib.CDBS_E_OLD_LAYOUT), OldLayout)
+    assert isinstance(_status_to_exc(lib.CDBS_E_INTERNAL), Internal)
     # Subclasses, so a broad `except CdbsError` still catches each.
     for code in (
         lib.CDBS_E_INVALID_ARG,
@@ -132,6 +136,8 @@ def test_every_error_status_maps_to_a_precise_type() -> None:
         lib.CDBS_E_SHUTDOWN,
         lib.CDBS_E_AGAIN,
         lib.CDBS_E_TOO_LARGE,
+        lib.CDBS_E_OLD_LAYOUT,
+        lib.CDBS_E_INTERNAL,
     ):
         assert isinstance(_status_to_exc(code), CdbsError)
     # An unmapped / future code never escapes as a bare int -> base class.
