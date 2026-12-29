@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 4u
+#define CDBS_ABI_VERSION_MINOR 5u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -63,6 +63,36 @@ extern "C" {
 #define CDBS_MAX_KEY_LEN ((size_t)512u)
 #define CDBS_MAX_VAL_LEN ((size_t)(64u * 1024u))
 #define CDBS_MAX_NAMESPACE_LEN ((size_t)128u)
+/* A scanned row's raw cdb_value bytes fit within this bound; a larger row is
+ * reported as CDBS_E_BUFFER_TOO_SMALL with the needed size (ABI 0.5, issue #19). */
+#define CDBS_MAX_ROW_LEN ((size_t)(64u * 1024u))
+/* Longest store (collection) name the catalog holds, in bytes of UTF-8. */
+#define CDBS_MAX_COLLECTION_NAME_LEN ((size_t)64u)
+
+/* The data model of a store, as the read-only catalog surface reports it (ABI
+ * 0.5, issue #19). The numeric values mirror the core `CDB_MODEL_*` constants and
+ * are a stable part of the ABI. A value outside this set is possible if a future
+ * core adds a model; a consumer treats an unknown value as "other". */
+typedef enum cdbs_model {
+    CDBS_MODEL_RELATIONAL = 1,
+    CDBS_MODEL_DOCUMENT = 2,
+    CDBS_MODEL_VECTOR = 3,
+    CDBS_MODEL_TIME_SERIES = 4,
+    CDBS_MODEL_GRAPH = 5
+} cdbs_model;
+
+/* One enumerable store, as reported by cdbs_catalog_next (ABI 0.5, issue #19).
+ * Caller-owned (stack) output; the name is a NUL-terminated copy. `full_text` is
+ * 1 when the store carries full-text settings (a searchable document store).
+ * Enclave (domain != 0) and dropped stores are never reported, so every row here
+ * names a public, live store. */
+typedef struct cdbs_collection {
+    char name[CDBS_MAX_COLLECTION_NAME_LEN + 1]; /* NUL-terminated store name */
+    size_t name_len;                             /* bytes in `name`, excluding the NUL */
+    uint32_t model;                              /* a cdbs_model value */
+    uint64_t store_id;                           /* core object id; stable, never reused */
+    int full_text;                               /* 1 if the store has full-text settings */
+} cdbs_collection;
 
 /* The opaque store handle. Wraps a core cdb_db + a namespace label + an
  * in-handle key->entry index; its layout is PRIVATE to cdbs_abi.c. */
@@ -176,6 +206,49 @@ cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const ui
  * successful close the handle is invalid and the caller MUST NOT reuse it --
  * null the pointer, as with free(). */
 cdbs_status cdbs_store_close(cdbs_store *s);
+
+/* ------------------------------------------------- read-only inspection (0.5)
+ * A bounded, read-only view of the store's native models for a consumer that
+ * explores an existing database (issue #19). Neither call writes, opens a
+ * transaction, or mutates the in-handle KV index; both take the database lock for
+ * a consistent snapshot. Enclave (domain != 0) stores are never exposed.
+ *
+ * Store names and row bytes are returned byte-exact and UNTRUSTED: the store
+ * never mutates them, so a consumer that DISPLAYS them must sanitize dangerous
+ * Unicode on its own (bidi overrides, zero-width/invisible chars, homoglyphs --
+ * "Trojan Source"). See gorovehq/combolite-core#187 for the layered policy
+ * (identifier validation at the write boundary + sanitize-on-display here). */
+
+/* Enumerates the database's stores (collections) in ascending store-id order.
+ * Pass `after_store_id` = 0 to start; on each call *out is filled with the next
+ * public, live store whose id is greater than `after_store_id`, and *done is 0;
+ * when none remains *done is 1 and *out is untouched. Iterate by passing the
+ * returned out->store_id as the next `after_store_id`. Enclave and dropped stores
+ * are skipped. The set is small; a consumer that wants another order sorts the
+ * materialized list itself. Returns:
+ *   CDBS_OK              *done / *out set as above.
+ *   CDBS_E_INVALID_ARG   s / out / done NULL, or s not a live handle. */
+cdbs_status cdbs_catalog_next(cdbs_store *s, uint64_t after_store_id, cdbs_collection *out,
+                              int *done);
+
+/* Reads the next live row of store `store_id` after entry `after_entry`, as the
+ * row's raw canonical cdb_value bytes copied into `buf` (cap bytes). Pass
+ * `after_entry` = 0 to start; *entry_id receives the row's entry id (pass it as
+ * the next `after_entry`), *len its byte length, and *done is 1 when no more rows
+ * remain (then *entry_id / buf are untouched). Document stores and row-layout
+ * relational stores only. Returns:
+ *   CDBS_OK                 a row was read; *entry_id / *len set, *done 0.
+ *   CDBS_OK (*done=1)       no row after `after_entry`.
+ *   CDBS_E_INVALID_ARG      s / entry_id / len / done NULL, s not live, or
+ *                           (buf NULL with cap != 0).
+ *   CDBS_E_NOT_FOUND        store_id is not a live store.
+ *   CDBS_E_TOO_LARGE        cap > CDBS_MAX_ROW_LEN.
+ *   CDBS_E_BUFFER_TOO_SMALL the row needs more than cap bytes; *len = the need.
+ *   CDBS_E_SECURITY         store_id names an enclave store (not exposed).
+ *   CDBS_E_UNSUPPORTED      the store's model has no row shape here (a columnar
+ *                           table, or a vector / time-series / graph store). */
+cdbs_status cdbs_row_scan_next(cdbs_store *s, uint64_t store_id, uint64_t after_entry,
+                               uint64_t *entry_id, uint8_t *buf, size_t cap, size_t *len, int *done);
 
 #ifdef __cplusplus
 }

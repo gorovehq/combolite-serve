@@ -159,3 +159,13 @@ target_link_libraries(test_cas_race PRIVATE combolite Threads::Threads)
 if(NOT CDBS_ABI_CHAOS)
   add_test(NAME test_cas_race COMMAND test_cas_race)
 endif()
+
+# The read-only inspection surface (issue #19) over relational models: compiles
+# the ABI source in and links core directly to create relational tables the serve
+# API cannot, then reads them back. Uses CDBS_WARNINGS_CORE (not -Wpedantic
+# -Werror), as the core-linked tests do.
+add_executable(test_read tests/test_read.c src/cdbs_abi.c)
+target_include_directories(test_read PRIVATE include ${CDBS_CORE_SRC} ${CDBS_CORE_INC})
+target_compile_options(test_read PRIVATE ${CDBS_WARNINGS_CORE})
+target_link_libraries(test_read PRIVATE combolite Threads::Threads)
+add_test(NAME test_read COMMAND test_read)

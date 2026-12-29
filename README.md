@@ -15,7 +15,7 @@ Design: `combolite-core/docs/adr/0010-async-multithreaded-serving-layer.md`.
 |---|---|---|
 | SV1 | Worker pool: POSIX pthreads, bounded job queue, fail-closed, graceful drain | done |
 | SV2 | Non-blocking submit + completion futures (poll / bounded wait) | done |
-| B0a | C ABI for key-value storage (`cdbs_abi`, now at 0.4) | done |
+| B0a | C ABI for key-value storage + read-only multi-model inspection (`cdbs_abi`, now at 0.5) | done |
 | B0b | Synchronous Python adapter (`combolite_serve`) | done |
 | SV3 | Async I/O (io_uring/epoll + fallback) | planned |
 | SV4 | Concurrent-reader fan-out (TSan) | planned |
@@ -51,6 +51,8 @@ guarded).
 | `cdbs_kv_count` / `cdbs_kv_key_at` | enumerate keys (no ordering guarantee) | 0.2 |
 | `cdbs_kv_del` | delete a key | 0.3 |
 | `cdbs_kv_cas` | atomic compare-and-swap; `CDBS_E_AGAIN` means re-read and retry | 0.4 |
+| `cdbs_catalog_next` | enumerate the database's stores (collections) in store-id order | 0.5 |
+| `cdbs_row_scan_next` | read the next row of a document / row-layout relational store | 0.5 |
 
 Limits: keys 1–512 bytes (any bytes, including NUL and non-UTF-8), values up to
 64 KiB, namespace labels 1–128 bytes.

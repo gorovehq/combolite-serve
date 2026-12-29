@@ -30,11 +30,13 @@
 #include "combolite/cdb_env.h"
 #include "combolite/cdb_value.h"
 
+#include "cdb_catalog.h"
 #include "cdb_db.h"
 #include "cdb_doc.h"
 #include "cdb_header.h"
 #include "cdb_index.h"
 #include "cdb_pager.h"
+#include "cdb_table.h"
 
 /* Handle validity sentinels: a live handle carries LIVE; close poisons to DEAD.
  * Guards NULL / never-opened / already-closed misuse fail-closed (reading a
@@ -85,6 +87,7 @@ struct cdbs_store {
     uint8_t *cat_page;
     uint8_t *doc_buffers;
     uint8_t *doc_stage;
+    uint8_t *table_buffers; /* lets cdb_table_* run on this db (#19 read API) */
 
     /* Serve work buffers: encode (build the doc body) and decode (cdb_doc_get). */
     uint8_t *enc_buf;
@@ -154,6 +157,7 @@ static void store_free(cdbs_store *s)
     free(s->enc_buf);
     free(s->doc_stage);
     free(s->doc_buffers);
+    free(s->table_buffers);
     free(s->cat_page);
     free(s->cat_entries);
     free(s->cat_work_bytes);
@@ -186,6 +190,7 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
     size_t record_sz;
     size_t cat_work_sz;
     size_t doc_bufs_sz;
+    size_t table_bufs_sz;
     size_t doc_stage_sz = 8u * page;
 
     /* All sizes below are built from compile-time constants bounded well under
@@ -197,6 +202,11 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
     if (cat_work_sz < 32u * 1024u)
         cat_work_sz = 32u * 1024u;
     doc_bufs_sz = cdb_doc_buffers_size(page, doc_max);
+    /* Row-layout relational tables are read through the core table API by the
+     * #19 inspection surface; it needs its own bounded scratch (col_work for
+     * columnar reads is NOT provisioned here -- columnar is reported
+     * CDBS_E_UNSUPPORTED this slice). */
+    table_bufs_sz = cdb_table_buffers_size(page, doc_max);
 
     s->arena = malloc(arena_size);
     s->nodes = calloc(node_cap, sizeof *s->nodes);
@@ -206,6 +216,7 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
     s->cat_entries = calloc(cat_entries_cap, sizeof *s->cat_entries);
     s->cat_page = malloc(page);
     s->doc_buffers = malloc(doc_bufs_sz);
+    s->table_buffers = malloc(table_bufs_sz);
     s->doc_stage = malloc(doc_stage_sz);
     s->enc_cap = doc_max;
     s->enc_buf = malloc(s->enc_cap);
@@ -215,8 +226,8 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
 
     if (s->arena == NULL || s->nodes == NULL || s->free_list == NULL || s->record_buf == NULL ||
         s->cat_work_bytes == NULL || s->cat_entries == NULL || s->cat_page == NULL ||
-        s->doc_buffers == NULL || s->doc_stage == NULL || s->enc_buf == NULL ||
-        s->dec_buf == NULL || s->index == NULL)
+        s->doc_buffers == NULL || s->table_buffers == NULL || s->doc_stage == NULL ||
+        s->enc_buf == NULL || s->dec_buf == NULL || s->index == NULL)
         return CDBS_E_NOMEM;
 
     memset(&s->cfg, 0, sizeof s->cfg);
@@ -234,6 +245,7 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
     s->cfg.catalog_work.entries_cap = (unsigned)cat_entries_cap;
     s->cfg.catalog_page = s->cat_page;
     s->cfg.doc_buffers = s->doc_buffers;
+    s->cfg.table_buffers = s->table_buffers;
     s->cfg.doc_max = doc_max;
     s->cfg.doc_stage = s->doc_stage;
     s->cfg.doc_stage_size = doc_stage_sz;
@@ -770,5 +782,207 @@ cdbs_status cdbs_store_close(cdbs_store *s)
     if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE)
         return CDBS_E_INVALID_ARG; /* guarded: NULL / never-opened / already-closed misuse */
     store_free(s);                 /* poisons magic, releases every owned resource, frees handle */
+    return CDBS_OK;
+}
+
+/* ------------------------------------------------- read-only inspection (0.5)
+ * Issue #19: a bounded, read-only view of the database's native models for a
+ * consumer that explores an existing store. Both calls take cdb_db_lock for a
+ * consistent snapshot (the core reads re-enter the re-entrant lock); neither
+ * writes, opens a transaction, or touches the in-handle KV index. Enclave
+ * (domain != 0) and dropped stores are never exposed (fail-closed). */
+
+cdbs_status cdbs_catalog_next(cdbs_store *s, uint64_t after_store_id, cdbs_collection *out,
+                              int *done)
+{
+    uint64_t id;
+    uint64_t next_id;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || out == NULL || done == NULL)
+        return CDBS_E_INVALID_ARG;
+
+    *done = 1;
+
+    cdb_db_lock(&s->db);
+    next_id = cdb_catalog_next_store_id(&s->db.catalog);
+    /* after_store_id >= next_id (incl. a garbage-large cursor) leaves nothing to
+     * report and avoids the id+1 overflow case. */
+    if (after_store_id < next_id) {
+        for (id = after_store_id + 1u; id < next_id; id++) {
+            cdb_store_info info;
+            cdb_status st = cdb_catalog_get_store(&s->db.catalog, id, &info);
+            if (st == CDB_E_NOT_FOUND)
+                continue; /* a gap: an enclave id, or an id never assigned to a store */
+            if (st != CDB_OK) {
+                cdb_db_unlock(&s->db);
+                return map_core_status(st);
+            }
+            if ((info.flags & CDB_STORE_DROPPED) != 0u)
+                continue; /* dropped: logically absent */
+            if (info.domain_id != 0u)
+                continue; /* enclave store: never exposed */
+
+            {
+                /* name_len is bounded by CDB_CATALOG_NAME_MAX (== the public cap);
+                 * clamp defensively so no over-long foreign record overruns `name`. */
+                size_t n = info.name_len;
+                if (n > CDBS_MAX_COLLECTION_NAME_LEN)
+                    n = CDBS_MAX_COLLECTION_NAME_LEN;
+                memcpy(out->name, info.name, n);
+                out->name[n] = '\0';
+                out->name_len = n;
+            }
+            out->model = info.model;
+            out->store_id = id;
+            out->full_text = (info.full_text_len != 0u) ? 1 : 0;
+            *done = 0;
+            cdb_db_unlock(&s->db);
+            return CDBS_OK;
+        }
+    }
+    cdb_db_unlock(&s->db);
+    return CDBS_OK; /* *done == 1: no store after after_store_id */
+}
+
+/* SET_LAYOUT field of the store settings object (combolite spec 14.10.1):
+ * 0 = row, 1 = column. Read straight from the catalog record's settings blob
+ * (cdb_store_info.vector) so a columnar table is rejected WITHOUT opening its
+ * table slot. Opening a columnar slot needs the col_work scratch this handle
+ * does not carry, and finalizing one on close fails (CDB_E_UNSUPPORTED) and
+ * leaks the db -- so cdb_table_is_column (which opens the slot) must not be used
+ * here. A row table is then read through the table API, whose row-layout slot
+ * closes cleanly. An unreadable/absent setting is treated as row: the row read
+ * path itself fails closed if that guess is ever wrong. */
+#define CDBS_SETTINGS_LAYOUT_FIELD 2u
+
+static int store_is_columnar(const cdbs_store *s, const cdb_store_info *info)
+{
+    cdb_value obj, fld;
+    int found = 0;
+
+    if (info->vector_len == 0u)
+        return 0;
+    if (cdb_value_read(info->vector, info->vector_len, s->db.pager.order, &obj) != CDB_OK ||
+        obj.type != CDB_TYPE_OBJECT)
+        return 0;
+    if (cdb_value_object_get(&obj, s->db.pager.order, CDBS_SETTINGS_LAYOUT_FIELD, &fld, &found) !=
+            CDB_OK ||
+        !found || fld.type != CDB_TYPE_INT)
+        return 0;
+    return fld.as.i64 == (int64_t)CDB_TABLE_LAYOUT_COLUMN;
+}
+
+cdbs_status cdbs_row_scan_next(cdbs_store *s, uint64_t store_id, uint64_t after_entry,
+                               uint64_t *entry_id, uint8_t *buf, size_t cap, size_t *len, int *done)
+{
+    cdb_store_info info;
+    cdb_status st;
+    uint64_t entry = 0u;
+    int dn = 0;
+    size_t blen = 0u;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || entry_id == NULL || len == NULL ||
+        done == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (buf == NULL && cap != 0u) /* NULL buffer only valid as a 0-cap size probe */
+        return CDBS_E_INVALID_ARG;
+    if (cap > CDBS_MAX_ROW_LEN) /* CWE-190: bound before any read */
+        return CDBS_E_TOO_LARGE;
+
+    *len = 0;
+    *done = 0;
+
+    cdb_db_lock(&s->db);
+
+    st = cdb_catalog_get_store(&s->db.catalog, store_id, &info);
+    if (st != CDB_OK) {
+        cdb_db_unlock(&s->db);
+        return (st == CDB_E_NOT_FOUND) ? CDBS_E_NOT_FOUND : map_core_status(st);
+    }
+    if ((info.flags & CDB_STORE_DROPPED) != 0u) {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_NOT_FOUND; /* dropped: logically absent */
+    }
+    if (info.domain_id != 0u) {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_SECURITY; /* enclave store: never exposed */
+    }
+
+    /* Row-shaped read, by model. A document iterates its own live-entry index; a
+     * relational table is read through the table API (its rows are not plain
+     * documents -- the document iterator rejects a table store). The vector /
+     * time-series / graph models have no row shape in this slice, and a columnar
+     * relational table needs the col_work scratch this handle does not carry --
+     * both are reported CDBS_E_UNSUPPORTED (never silently empty). */
+    if (info.model == CDB_MODEL_DOCUMENT) {
+        st = cdb_doc_next_live(&s->db, store_id, after_entry, &entry, &dn);
+        if (st != CDB_OK) {
+            cdb_db_unlock(&s->db);
+            return map_core_status(st);
+        }
+        if (dn) {
+            *done = 1;
+            cdb_db_unlock(&s->db);
+            return CDBS_OK; /* no row after after_entry */
+        }
+        /* The row is the whole committed body (a cdb_value object); return its
+         * raw canonical bytes, the caller decodes. Larger than cap reports the
+         * needed size via *len and copies nothing (cdb_doc_get contract). */
+        st = cdb_doc_get(&s->db, store_id, entry, 0u, buf, cap, &blen, NULL, 0, NULL, NULL);
+    } else if (info.model == CDB_MODEL_RELATIONAL) {
+        cdb_table_cursor cur;
+        uint64_t batch[32];
+        size_t got = 0u, i;
+        int have = 0;
+
+        if (store_is_columnar(s, &info)) {
+            cdb_db_unlock(&s->db);
+            return CDBS_E_UNSUPPORTED; /* columnar read needs col_work (deferred) */
+        }
+        /* Entry-order scan (CDB_TABLE_NO_INDEX) for the first live entry strictly
+         * after after_entry. Stateless like the document path: a fresh cursor each
+         * call, which re-reads up to after_entry -- acceptable for an inspection
+         * surface over modest stores; entry order is ascending so the first entry
+         * past after_entry is the next one. */
+        memset(&cur, 0, sizeof cur);
+        for (;;) {
+            st = cdb_table_scan(&s->db, store_id, CDB_TABLE_NO_INDEX, NULL, 0, NULL, 0, &cur, batch,
+                                sizeof batch / sizeof batch[0], &got);
+            if (st != CDB_OK) {
+                cdb_db_unlock(&s->db);
+                return map_core_status(st);
+            }
+            if (got == 0u)
+                break; /* end of table */
+            for (i = 0; i < got; i++) {
+                if (batch[i] > after_entry) {
+                    entry = batch[i];
+                    have = 1;
+                    break;
+                }
+            }
+            if (have)
+                break;
+        }
+        if (!have) {
+            *done = 1;
+            cdb_db_unlock(&s->db);
+            return CDBS_OK; /* no row after after_entry */
+        }
+        st = cdb_table_get(&s->db, store_id, entry, buf, cap, &blen);
+    } else {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_UNSUPPORTED; /* vector / time-series / graph: no row shape */
+    }
+
+    if (st != CDB_OK) {
+        *len = blen; /* BUFFER_TOO_SMALL reports the needed size */
+        cdb_db_unlock(&s->db);
+        return map_core_status(st);
+    }
+    *entry_id = entry;
+    *len = blen;
+    *done = 0;
+    cdb_db_unlock(&s->db);
     return CDBS_OK;
 }
