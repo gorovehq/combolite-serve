@@ -29,7 +29,9 @@ typedef enum cdbs_status {
     CDBS_E_AGAIN = -4,            /* non-blocking submit found the bounded queue full */
     CDBS_E_NOT_FOUND = -5,        /* B0a: a get on a key never put / a deleted key */
     CDBS_E_BUFFER_TOO_SMALL = -6, /* B0a: get buf < stored value; *out_len = needed, nothing copied */
-    CDBS_E_TOO_LARGE = -7         /* B0a: a length exceeds its CDBS_MAX_* bound; nothing stored */
+    CDBS_E_TOO_LARGE = -7,        /* B0a: a length exceeds its CDBS_MAX_* bound; nothing stored */
+    CDBS_E_UNSUPPORTED = -8,      /* 0.5: the read is not supported for this store's model (#19) */
+    CDBS_E_SECURITY = -9          /* 0.5: refused on a confidentiality boundary (enclave store) */
 } cdbs_status;
 
 #ifdef __cplusplus

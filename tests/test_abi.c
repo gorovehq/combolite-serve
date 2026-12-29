@@ -775,6 +775,110 @@ static void test_cas_no_lost_update(void)
     rmtree(dir);
 }
 
+/* Issue #19: the read-only inspection surface (ABI 0.5). Creates two document
+ * pools (two namespaces on one db file), then enumerates them with
+ * cdbs_catalog_next and scans their rows with cdbs_row_scan_next, plus the error
+ * branches. Serve-only; the relational model + the UNSUPPORTED/SECURITY branches
+ * are covered by the core-linked test_read.c. */
+static void test_catalog_and_row_scan(void)
+{
+    char dir[300], base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base); /* ns "tenant_a" */
+    const uint8_t k1[] = {'a', '1'}, v1[] = {0x10, 0x11, 0x12};
+    const uint8_t k2[] = {'a', '2'}, v2[] = {0x20};
+    const uint8_t kb[] = {'b', '1'}, vb[] = {0x30, 0x31};
+    cdbs_store *sb = NULL, *s2 = NULL;
+    cdbs_collection col;
+    int done = 0;
+    uint64_t after, sid_a = 0, sid_b = 0, eid = 0;
+    int found_a = 0, found_b = 0, ncols = 0, rdone = 0, rows;
+    uint8_t rb[CDBS_MAX_ROW_LEN];
+    size_t rl = 0;
+
+    check(cdbs_kv_put(s, k1, sizeof k1, v1, sizeof v1) == CDBS_OK, "cat: put a1");
+    check(cdbs_kv_put(s, k2, sizeof k2, v2, sizeof v2) == CDBS_OK, "cat: put a2");
+    check(cdbs_store_close(s) == CDBS_OK, "cat: close tenant_a");
+
+    check(cdbs_store_open(&sb, base, "tenant_b") == CDBS_OK && sb != NULL, "cat: open tenant_b");
+    check(cdbs_kv_put(sb, kb, sizeof kb, vb, sizeof vb) == CDBS_OK, "cat: put b1");
+    check(cdbs_store_close(sb) == CDBS_OK, "cat: close tenant_b");
+
+    check(cdbs_store_open(&s2, base, "tenant_a") == CDBS_OK && s2 != NULL, "cat: reopen tenant_a");
+
+    /* Enumerate: both document pools, ascending store id, no duplicates. */
+    after = 0;
+    for (;;) {
+        cdbs_status rc = cdbs_catalog_next(s2, after, &col, &done);
+        check(rc == CDBS_OK, "cat: catalog_next OK");
+        if (rc != CDBS_OK || done)
+            break;
+        check(col.store_id > after, "cat: store id strictly ascends");
+        check(col.model == (uint32_t)CDBS_MODEL_DOCUMENT, "cat: model is DOCUMENT");
+        if (col.name_len == 8u && memcmp(col.name, "tenant_a", 8) == 0) {
+            found_a = 1;
+            sid_a = col.store_id;
+        }
+        if (col.name_len == 8u && memcmp(col.name, "tenant_b", 8) == 0) {
+            found_b = 1;
+            sid_b = col.store_id;
+        }
+        after = col.store_id;
+        if (++ncols > 64) {
+            check(0, "cat: enumeration did not terminate");
+            break;
+        }
+    }
+    check(done == 1, "cat: enumeration terminates with done");
+    check(found_a && found_b, "cat: both collections enumerated");
+    check(ncols == 2, "cat: exactly two collections");
+    check(sid_a != sid_b, "cat: distinct store ids");
+
+    /* Row scan tenant_a: two rows (the two KV values); cursor terminates. */
+    rows = 0;
+    after = 0;
+    for (;;) {
+        cdbs_status rc = cdbs_row_scan_next(s2, sid_a, after, &eid, rb, sizeof rb, &rl, &rdone);
+        check(rc == CDBS_OK, "cat: row_scan_next tenant_a OK");
+        if (rc != CDBS_OK || rdone)
+            break;
+        check(eid > after, "cat: entry id ascends");
+        check(rl > 0, "cat: row has bytes");
+        after = eid;
+        if (++rows > 64) {
+            check(0, "cat: row scan did not terminate");
+            break;
+        }
+    }
+    check(rows == 2, "cat: tenant_a has two rows");
+
+    /* tenant_b: one row. */
+    rows = 0;
+    after = 0;
+    for (;;) {
+        cdbs_status rc = cdbs_row_scan_next(s2, sid_b, after, &eid, rb, sizeof rb, &rl, &rdone);
+        if (rc != CDBS_OK || rdone)
+            break;
+        after = eid;
+        if (++rows > 64)
+            break;
+    }
+    check(rows == 1, "cat: tenant_b has one row");
+
+    /* Error branches. */
+    check(cdbs_row_scan_next(s2, 0xDEADBEEFu, 0, &eid, rb, sizeof rb, &rl, &rdone) == CDBS_E_NOT_FOUND,
+          "cat: scan of a nonexistent store is NOT_FOUND");
+    check(cdbs_row_scan_next(s2, sid_a, 0, &eid, rb, CDBS_MAX_ROW_LEN + 1u, &rl, &rdone) ==
+              CDBS_E_TOO_LARGE,
+          "cat: cap over the row bound is TOO_LARGE");
+    check(cdbs_catalog_next(NULL, 0, &col, &done) == CDBS_E_INVALID_ARG, "cat: catalog_next NULL handle");
+    check(cdbs_catalog_next(s2, 0, NULL, &done) == CDBS_E_INVALID_ARG, "cat: catalog_next NULL out");
+    check(cdbs_row_scan_next(s2, sid_a, 0, NULL, rb, sizeof rb, &rl, &rdone) == CDBS_E_INVALID_ARG,
+          "cat: row_scan NULL entry_id");
+
+    cdbs_store_close(s2);
+    rmtree(dir);
+}
+
 int main(void)
 {
     printf("test_abi: ABI version %u.%u\n", CDBS_ABI_VERSION_MAJOR, CDBS_ABI_VERSION_MINOR);
@@ -795,6 +899,7 @@ int main(void)
     test_cas_no_lost_update();
     test_reopen_persists_index();
     test_binary_keys_roundtrip();
+    test_catalog_and_row_scan();
     test_partial_open_failure_no_leak();
 
     if (g_failures != 0) {
