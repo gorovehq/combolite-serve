@@ -506,7 +506,8 @@ static void test_cas_atomic_swap(void)
 
 /* Issue #14: a store written, closed and reopened at the same path+namespace
  * must read back its committed data. The in-handle key index is rebuilt from the
- * persisted document summaries on open; before the fix (or under CDBS_ABI_CHAOS,
+ * persisted document bodies on open (issue #24; pre-#24 stores fall back to the
+ * summary); before the fix (or under CDBS_ABI_CHAOS,
  * which skips the rebuild) the reopened handle reads empty -> these checks RED. */
 static void test_reopen_persists_index(void)
 {
@@ -558,6 +559,105 @@ static void test_reopen_persists_index(void)
     check(out_len == sizeof v3 && memcmp(buf, v3, sizeof v3) == 0,
           "reopen: k1 holds the replaced value");
     cdbs_store_close(s3);
+    rmtree(dir);
+}
+
+/* Returns 1 if key (k[0..klen)) appears in the handle's enumeration. */
+static int enum_contains(const cdbs_store *s, const uint8_t *k, size_t klen)
+{
+    size_t count = 0, i;
+    if (cdbs_kv_count(s, &count) != CDBS_OK)
+        return 0;
+    for (i = 0; i < count; i++) {
+        uint8_t kb[CDBS_MAX_KEY_LEN];
+        size_t klen_i = 0;
+        if (cdbs_kv_key_at(s, i, kb, sizeof kb, &klen_i) != CDBS_OK)
+            return 0;
+        if (klen_i == klen && memcmp(kb, k, klen) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Issue #24: keys that are not valid UTF-8 (0xFF 0xFE), a lone NUL, and a key
+ * with an embedded NUL must survive the whole lifecycle -- put, get, enumerate,
+ * close+reopen, cas, delete -- and reopen byte-exact. Before the fix the key was
+ * stored as the document summary, which the core rejects unless it is valid UTF-8,
+ * so the first put returned CDBS_E_NOMEM (a mislabelled CDB_E_INVALID_ARG) and
+ * these checks go RED. The key now rides the body as binary field 2, so any bytes
+ * round-trip. */
+static void test_binary_keys_roundtrip(void)
+{
+    char dir[300];
+    char base[320];
+    cdbs_store *s = open_fresh(dir, sizeof dir, base, sizeof base);
+    const uint8_t kbin[] = {0xFF, 0xFE};       /* the exact repro: invalid UTF-8 */
+    const uint8_t knul[] = {0x00};             /* a lone NUL byte */
+    const uint8_t kemb[] = {'a', 0x00, 'b'};   /* an embedded NUL */
+    const uint8_t vA[] = {0x01, 0x02, 0x03};
+    const uint8_t vB[] = {0x04};
+    const uint8_t vC[] = {0xAA, 0xBB};
+    const uint8_t vA2[] = {0x09, 0x08, 0x07, 0x06};
+    cdbs_store *s2 = NULL;
+    uint8_t buf[64];
+    size_t out_len = 0;
+    size_t count = 0;
+
+    /* put: all three binary keys store (RED before #24: the first returns NOMEM). */
+    check(cdbs_kv_put(s, kbin, sizeof kbin, vA, sizeof vA) == CDBS_OK,
+          "bin: put a non-UTF-8 key (0xFF 0xFE) OK (RED before #24)");
+    check(cdbs_kv_put(s, knul, sizeof knul, vB, sizeof vB) == CDBS_OK, "bin: put a NUL key OK");
+    check(cdbs_kv_put(s, kemb, sizeof kemb, vC, sizeof vC) == CDBS_OK,
+          "bin: put an embedded-NUL key OK");
+
+    /* get: each reads back byte-exact on the live handle. */
+    memset(buf, 0x5A, sizeof buf);
+    check(cdbs_kv_get(s, kbin, sizeof kbin, buf, sizeof buf, &out_len) == CDBS_OK &&
+              out_len == sizeof vA && memcmp(buf, vA, sizeof vA) == 0,
+          "bin: get the non-UTF-8 key byte-exact");
+
+    /* enumerate: every binary key is reported by key_at. */
+    check(cdbs_kv_count(s, &count) == CDBS_OK && count == 3u, "bin: 3 keys enumerate");
+    check(enum_contains(s, kbin, sizeof kbin), "bin: the non-UTF-8 key enumerates");
+    check(enum_contains(s, knul, sizeof knul), "bin: the NUL key enumerates");
+    check(enum_contains(s, kemb, sizeof kemb), "bin: the embedded-NUL key enumerates");
+
+    /* close + reopen: binary keys rehydrate from the body (field 2) byte-exact. */
+    check(cdbs_store_close(s) == CDBS_OK, "bin: close after writes OK");
+    check(cdbs_store_open(&s2, base, "tenant_a") == CDBS_OK && s2 != NULL, "bin: reopen OK");
+    check(cdbs_kv_count(s2, &count) == CDBS_OK && count == 3u, "bin: 3 keys after reopen");
+    memset(buf, 0x5A, sizeof buf);
+    check(cdbs_kv_get(s2, kbin, sizeof kbin, buf, sizeof buf, &out_len) == CDBS_OK &&
+              out_len == sizeof vA && memcmp(buf, vA, sizeof vA) == 0,
+          "bin: non-UTF-8 key reads back byte-exact after reopen");
+    memset(buf, 0x5A, sizeof buf);
+    check(cdbs_kv_get(s2, kemb, sizeof kemb, buf, sizeof buf, &out_len) == CDBS_OK &&
+              out_len == sizeof vC && memcmp(buf, vC, sizeof vC) == 0,
+          "bin: embedded-NUL key reads back byte-exact after reopen");
+
+    /* cas: a binary key compare-and-swaps, and the new body keeps the key. */
+    check(cdbs_kv_cas(s2, kbin, sizeof kbin, vA, sizeof vA, vA2, sizeof vA2) == CDBS_OK,
+          "bin: cas on the non-UTF-8 key OK");
+    memset(buf, 0x5A, sizeof buf);
+    check(cdbs_kv_get(s2, kbin, sizeof kbin, buf, sizeof buf, &out_len) == CDBS_OK &&
+              out_len == sizeof vA2 && memcmp(buf, vA2, sizeof vA2) == 0,
+          "bin: non-UTF-8 key holds the swapped value");
+
+    /* delete: a binary key deletes and stops enumerating/getting, and that
+     * persists across another reopen. */
+    check(cdbs_kv_del(s2, knul, sizeof knul) == CDBS_OK, "bin: delete the NUL key OK");
+    check(cdbs_kv_count(s2, &count) == CDBS_OK && count == 2u, "bin: 2 keys after delete");
+    check(cdbs_kv_get(s2, knul, sizeof knul, buf, sizeof buf, &out_len) == CDBS_E_NOT_FOUND,
+          "bin: the deleted NUL key is gone");
+    check(cdbs_store_close(s2) == CDBS_OK, "bin: close after cas/delete OK");
+
+    s2 = NULL;
+    check(cdbs_store_open(&s2, base, "tenant_a") == CDBS_OK && s2 != NULL, "bin: reopen after delete OK");
+    check(cdbs_kv_count(s2, &count) == CDBS_OK && count == 2u, "bin: delete persisted (2 keys)");
+    check(enum_contains(s2, kbin, sizeof kbin), "bin: non-UTF-8 key survives the reopen");
+    check(enum_contains(s2, kemb, sizeof kemb), "bin: embedded-NUL key survives the reopen");
+    check(!enum_contains(s2, knul, sizeof knul), "bin: the deleted NUL key stays gone");
+    cdbs_store_close(s2);
     rmtree(dir);
 }
 
@@ -694,6 +794,7 @@ int main(void)
     test_cas_sees_other_process();
     test_cas_no_lost_update();
     test_reopen_persists_index();
+    test_binary_keys_roundtrip();
     test_partial_open_failure_no_leak();
 
     if (g_failures != 0) {
