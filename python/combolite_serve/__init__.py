@@ -16,19 +16,33 @@ from combolite_serve.errors import (
     CdbsError,
     InvalidArg,
     NoMem,
+    NotFound,
+    Security,
     Shutdown,
     StoreClosed,
     TooLarge,
+    Unsupported,
 )
-from combolite_serve.store import Store
+from combolite_serve.store import Collection, Model, Store
+from combolite_serve.value import DecodeError, Raw, Ref, Timestamp, decode
 
 __all__ = [
     "Again",
     "CdbsError",
+    "Collection",
+    "DecodeError",
     "InvalidArg",
+    "Model",
     "NoMem",
+    "NotFound",
+    "Raw",
+    "Ref",
+    "Security",
     "Shutdown",
     "Store",
     "StoreClosed",
+    "Timestamp",
     "TooLarge",
+    "Unsupported",
+    "decode",
 ]

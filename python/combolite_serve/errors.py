@@ -50,6 +50,31 @@ class Again(CdbsError):
     """
 
 
+class NotFound(CdbsError):
+    """A named store does not exist (``CDBS_E_NOT_FOUND`` in a scan context).
+
+    The KV path maps not-found to ``None`` / ``False``; the inspection path
+    (:meth:`Store.scan_rows`) raises this when the store id itself is unknown or
+    dropped, distinct from "no more rows" (which ends the iteration cleanly).
+    """
+
+
+class Unsupported(CdbsError):
+    """The store's model has no row shape at this ABI (``CDBS_E_UNSUPPORTED``).
+
+    Returned by the 0.5 inspection surface for a columnar relational table or a
+    vector / time-series / graph store (ABI 0.5 / #19).
+    """
+
+
+class Security(CdbsError):
+    """A read was refused on a confidentiality boundary (``CDBS_E_SECURITY``).
+
+    The 0.5 inspection surface reports this for an enclave (encrypted-domain)
+    store, which is never exposed (ABI 0.5 / #19).
+    """
+
+
 class StoreClosed(CdbsError):
     """A method was called on an already-closed :class:`Store`.
 
