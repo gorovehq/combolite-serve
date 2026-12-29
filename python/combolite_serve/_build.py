@@ -43,14 +43,28 @@ ffibuilder.cdef(
         CDBS_E_AGAIN = -4,
         CDBS_E_NOT_FOUND = -5,
         CDBS_E_BUFFER_TOO_SMALL = -6,
-        CDBS_E_TOO_LARGE = -7
+        CDBS_E_TOO_LARGE = -7,
+        CDBS_E_UNSUPPORTED = -8,
+        CDBS_E_SECURITY = -9
     } cdbs_status;
 
     typedef struct cdbs_store cdbs_store;
 
+    /* ABI 0.5 read-only inspection (#19): one enumerable store. `name` is a
+       NUL-terminated copy; cffi reads its real array size from the header. */
+    typedef struct cdbs_collection {
+        char name[...];
+        size_t name_len;
+        uint32_t model;
+        uint64_t store_id;
+        int full_text;
+    } cdbs_collection;
+
     #define CDBS_MAX_KEY_LEN ...
     #define CDBS_MAX_VAL_LEN ...
     #define CDBS_MAX_NAMESPACE_LEN ...
+    #define CDBS_MAX_ROW_LEN ...
+    #define CDBS_MAX_COLLECTION_NAME_LEN ...
 
     cdbs_status cdbs_store_open(cdbs_store **out, const char *path,
                                 const char *namespace);
@@ -66,6 +80,13 @@ ffibuilder.cdef(
                             const uint8_t *expected, size_t elen,
                             const uint8_t *new_val, size_t nlen);
     cdbs_status cdbs_store_close(cdbs_store *s);
+
+    cdbs_status cdbs_catalog_next(cdbs_store *s, uint64_t after_store_id,
+                                  cdbs_collection *out, int *done);
+    cdbs_status cdbs_row_scan_next(cdbs_store *s, uint64_t store_id,
+                                   uint64_t after_entry, uint64_t *entry_id,
+                                   uint8_t *buf, size_t cap, size_t *len,
+                                   int *done);
     """
 )
 

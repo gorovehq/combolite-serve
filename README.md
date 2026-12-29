@@ -74,6 +74,17 @@ existed; `cas`: swapped), or a typed exception (`CdbsError` and its subclasses
 opaque handle is never dereferenced in Python; inputs are validated/bounded
 before crossing the FFI. The asyncio bridge is a later slice (B4).
 
+The **0.5 read-only inspection** surface (#19) adds `Store.collections()` —
+enumerate the database's stores as typed `Collection`s (name, `Model`, store id,
+full-text flag) — and `Store.scan_rows(store_id)` — iterate a document or
+row-layout relational store's rows as raw bytes. `combolite_serve.value.decode`
+turns a row's canonical `cdb_value` bytes into Python objects (scalars, `list`,
+a `{field_id: value}` `dict`, `Ref` / `Timestamp`, or `Raw` for an uninterpreted
+type). Row/name bytes are byte-exact and untrusted — a consumer that displays a
+decoded string sanitizes Unicode itself (combolite-core#187). New typed
+outcomes: `NotFound` (unknown store), `Unsupported` (columnar / vector /
+time-series / graph), `Security` (enclave store).
+
 Build + test it (a fresh clone must init the submodule and build the C library
 first, so the extension can link):
 

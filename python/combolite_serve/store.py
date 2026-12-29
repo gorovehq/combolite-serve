@@ -14,6 +14,9 @@ adapter (ADR-0009/0012).
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from dataclasses import dataclass
+from enum import IntEnum
 from types import TracebackType
 from typing import Any
 
@@ -23,14 +26,59 @@ from combolite_serve.errors import (
     CdbsError,
     InvalidArg,
     NoMem,
+    NotFound,
+    Security,
     Shutdown,
     StoreClosed,
     TooLarge,
+    Unsupported,
 )
+
+
+class Model(IntEnum):
+    """A store's native data model (mirrors the C ``cdbs_model`` enum)."""
+
+    RELATIONAL = 1
+    DOCUMENT = 2
+    VECTOR = 3
+    TIME_SERIES = 4
+    GRAPH = 5
+
+
+@dataclass(frozen=True)
+class Collection:
+    """One enumerable store, as reported by :meth:`Store.collections` (ABI 0.5).
+
+    ``name`` is the store's name (UTF-8; a consumer that displays it must still
+    sanitize dangerous Unicode -- see gorovehq/combolite-core#187). ``model`` is
+    a :class:`Model` (or the raw int for an unknown future model). ``store_id``
+    is the stable core object id to pass to :meth:`Store.scan_rows`.
+    """
+
+    name: str
+    model: Model | int
+    store_id: int
+    full_text: bool
+
+
+def _as_model(value: int) -> Model | int:
+    """Map a model id to :class:`Model`, or keep the int if unrecognized."""
+    try:
+        return Model(value)
+    except ValueError:
+        return value
 
 # Initial caller-owned buffer for ``get``. Most values fit; a larger value
 # triggers a single bounded grow-and-retry on the exact needed length.
 _INITIAL_GET_CAP = 256
+
+# Initial caller-owned buffer for a row read; grows once to the exact needed
+# length on CDBS_E_BUFFER_TOO_SMALL (bounded by CDBS_MAX_ROW_LEN).
+_INITIAL_ROW_CAP = 4096
+
+# A defensive ceiling on an enumeration so a malformed catalog that fails to
+# advance the cursor cannot hang the caller (the C contract advances it).
+_MAX_ENUM = 1 << 20
 
 # Every ABI error status the adapter may surface -> its typed exception.
 # ``CDBS_OK`` returns, ``CDBS_E_NOT_FOUND`` -> ``None`` and
@@ -43,6 +91,8 @@ _STATUS_EXC: dict[int, type[CdbsError]] = {
     int(lib.CDBS_E_SHUTDOWN): Shutdown,
     int(lib.CDBS_E_AGAIN): Again,
     int(lib.CDBS_E_TOO_LARGE): TooLarge,
+    int(lib.CDBS_E_UNSUPPORTED): Unsupported,
+    int(lib.CDBS_E_SECURITY): Security,
 }
 
 
@@ -235,6 +285,81 @@ class Store:
                 raise _status_to_exc(st)
             out.append(bytes(ffi.buffer(buf, int(out_klen[0]))))
         return out
+
+    def collections(self) -> list[Collection]:
+        """Enumerate the database's stores (collections) in store-id order (ABI 0.5 / #19).
+
+        Returns one :class:`Collection` per public, live store (enclave and dropped
+        stores are skipped by the C ABI). The result is a snapshot of a small set;
+        callers sort/filter it. Raises a typed :mod:`combolite_serve.errors`
+        exception on an ABI error, or :class:`StoreClosed` on a closed handle.
+        """
+        handle = self._check_open()
+        out = ffi.new("cdbs_collection *")
+        done = ffi.new("int *")
+        after = 0
+        result: list[Collection] = []
+        for _ in range(_MAX_ENUM):
+            status = lib.cdbs_catalog_next(handle, after, out, done)
+            if int(status) != int(lib.CDBS_OK):
+                raise _status_to_exc(status)
+            if int(done[0]):
+                return result
+            name = bytes(ffi.buffer(out.name, int(out.name_len))).decode("utf-8")
+            store_id = int(out.store_id)
+            result.append(
+                Collection(
+                    name=name,
+                    model=_as_model(int(out.model)),
+                    store_id=store_id,
+                    full_text=bool(out.full_text),
+                )
+            )
+            after = store_id  # the C ABI guarantees this strictly ascends
+        raise CdbsError("catalog enumeration did not terminate")  # defensive; unreachable
+
+    def scan_rows(self, store_id: int) -> Iterator[tuple[int, bytes]]:
+        """Yield ``(entry_id, row_bytes)`` for each live row of ``store_id`` (ABI 0.5 / #19).
+
+        ``store_id`` comes from :meth:`collections`. Rows are yielded in entry-id
+        order; ``row_bytes`` is the row's raw canonical ``cdb_value`` (decode it
+        with :func:`combolite_serve.value.decode`). Document and row-layout
+        relational stores are supported. Raises :class:`~combolite_serve.errors.NotFound`
+        if the store id is unknown/dropped, :class:`~combolite_serve.errors.Unsupported`
+        for a columnar / vector / time-series / graph store, or
+        :class:`~combolite_serve.errors.Security` for an enclave store.
+
+        The row bytes are untrusted content: a consumer that displays a decoded
+        string must sanitize dangerous Unicode itself (combolite-core#187).
+        """
+        handle = self._check_open()
+        if not isinstance(store_id, int):
+            raise TypeError(f"store_id must be int, not {type(store_id).__name__}")
+        entry_out = ffi.new("uint64_t *")
+        len_out = ffi.new("size_t *")
+        done = ffi.new("int *")
+        cap = _INITIAL_ROW_CAP
+        buf = ffi.new("uint8_t[]", cap)
+        after = 0
+        while True:
+            status = lib.cdbs_row_scan_next(
+                handle, store_id, after, entry_out, buf, cap, len_out, done
+            )
+            if int(status) == int(lib.CDBS_E_BUFFER_TOO_SMALL):
+                cap = int(len_out[0])  # grow to exactly the needed length, retry once
+                buf = ffi.new("uint8_t[]", cap)
+                status = lib.cdbs_row_scan_next(
+                    handle, store_id, after, entry_out, buf, cap, len_out, done
+                )
+            if int(status) == int(lib.CDBS_E_NOT_FOUND):
+                raise NotFound(f"no store with id {store_id}")
+            if int(status) != int(lib.CDBS_OK):
+                raise _status_to_exc(status)
+            if int(done[0]):
+                return
+            entry = int(entry_out[0])
+            yield entry, self._materialize(buf, int(len_out[0]))
+            after = entry
 
     @staticmethod
     def _materialize(buf: Any, length: int) -> bytes:
