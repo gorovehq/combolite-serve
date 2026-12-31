@@ -294,6 +294,13 @@ cdbs_status cdbs_kv_cas(cdbs_store *s, const uint8_t *key, size_t klen, const ui
  * null the pointer, as with free(). */
 cdbs_status cdbs_store_close(cdbs_store *s);
 
+/* Number of store handles whose single backing arena is currently live (opened,
+ * not yet closed). Each cdbs_store_open adds one, each cdbs_store_close removes
+ * one; it is 0 when every handle has been closed. A leak guard for tests and
+ * diagnostics -- ASan+LeakSanitizer remains the authoritative leak gate. The
+ * counter is atomic (safe to read from any thread). */
+size_t cdbs_debug_live_stores(void);
+
 /* ------------------------------------------------- read-only inspection (0.5)
  * A bounded, read-only view of the store's native models for a consumer that
  * explores an existing database (issue #19). Neither call writes, opens a
