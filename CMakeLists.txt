@@ -169,3 +169,21 @@ target_include_directories(test_read PRIVATE include ${CDBS_CORE_SRC} ${CDBS_COR
 target_compile_options(test_read PRIVATE ${CDBS_WARNINGS_CORE})
 target_link_libraries(test_read PRIVATE combolite Threads::Threads)
 add_test(NAME test_read COMMAND test_read)
+
+# Graph / link model over the ABI (0.6, issue #36): read + write. Links the ABI
+# shared lib like test_abi (inherits -fsanitize from `combolite` PUBLIC).
+add_executable(test_graph tests/test_graph.c)
+target_compile_options(test_graph PRIVATE ${CDBS_WARNINGS} ${CDBS_COV_FLAGS})
+target_link_options(test_graph PRIVATE ${CDBS_COV_FLAGS})
+target_link_libraries(test_graph PRIVATE cdbs_abi)
+add_test(NAME test_graph COMMAND test_graph)
+
+# red->green chaos: the same test with the link_remove skipped, so the
+# "one edge remains after remove" assertion must FAIL (proves it observes the
+# removal). Test-local macro; the ABI/core are untouched.
+add_executable(test_graph_chaos tests/test_graph.c)
+target_compile_definitions(test_graph_chaos PRIVATE CDBS_GRAPH_CHAOS=1)
+target_compile_options(test_graph_chaos PRIVATE ${CDBS_WARNINGS})
+target_link_libraries(test_graph_chaos PRIVATE cdbs_abi)
+add_test(NAME test_graph_chaos COMMAND test_graph_chaos)
+set_tests_properties(test_graph_chaos PROPERTIES WILL_FAIL TRUE)

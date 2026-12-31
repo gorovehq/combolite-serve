@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 5u
+#define CDBS_ABI_VERSION_MINOR 6u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -93,6 +93,52 @@ typedef struct cdbs_collection {
     uint64_t store_id;                           /* core object id; stable, never reused */
     int full_text;                               /* 1 if the store has full-text settings */
 } cdbs_collection;
+
+/* ---- graph / link model (ABI 0.6, issue #38) --------------------------------
+ * The graph lane: a typed, directed, weighted edge between two entries. Read AND
+ * write (the first writable non-document model over the port). A link type is a
+ * catalog object (define once, immediate commit); a link is a tombstone-aware
+ * edge committed inside a transaction. Enclave ends are refused on a
+ * confidentiality boundary (CDBS_E_SECURITY), mirroring the 0.5 read surface. */
+
+/* Link direction for a per-entry traversal; mirrors the core CDB_LINK_* values
+ * and is a stable part of the ABI. */
+#define CDBS_LINK_OUT 0 /* edges where the entry is the source */
+#define CDBS_LINK_IN 1  /* edges where the entry is the target */
+
+/* Link-type cardinality; mirrors the core CDB_CARD_* values and is a stable part
+ * of the ABI. One of these must be passed to cdbs_link_define_type (there is no
+ * "unbounded" zero -- N_M is the many-to-many / general-graph choice). */
+#define CDBS_LINK_CARD_1_1 1u /* at most one target per source and vice versa */
+#define CDBS_LINK_CARD_1_N 2u /* one source, many targets */
+#define CDBS_LINK_CARD_N_M 3u /* many-to-many (general graph) */
+
+/* What happens to a link when an endpoint entry is deleted; mirrors the core
+ * CDB_LINK_ON_DELETE_* values. */
+#define CDBS_LINK_ON_DELETE_TOMBSTONE 0u /* the link is tombstoned, kept dead */
+#define CDBS_LINK_ON_DELETE_CASCADE 1u   /* deleting the entry removes the link */
+#define CDBS_LINK_ON_DELETE_REFUSE 2u    /* a live link refuses the entry's delete */
+
+/* Longest link-type name the catalog holds, in bytes of UTF-8 (shares the
+ * collection-name bound). */
+#define CDBS_MAX_LINK_TYPE_NAME_LEN CDBS_MAX_COLLECTION_NAME_LEN
+
+/* One directed edge, as read back by cdbs_link_list_next / cdbs_link_scan_next
+ * and as the paging cursor (`after`) for both. Caller-owned (stack) output; the
+ * endpoints are (store, entry) references into core objects. `weight` and `flags`
+ * are not part of the enumeration key, so an `after` cursor needs only the type
+ * and the two endpoints set. `flags` carries the core CDB_LINK_* state bits
+ * (0 for a plain live edge); reads enumerate LIVE links only, so a returned row
+ * is live. */
+typedef struct cdbs_link {
+    uint64_t type;      /* link-type id (from cdbs_link_define_type / _find_type) */
+    uint64_t src_store; /* source endpoint: core store id */
+    uint64_t src_entry; /* source endpoint: entry id */
+    uint64_t tgt_store; /* target endpoint: core store id */
+    uint64_t tgt_entry; /* target endpoint: entry id */
+    float weight;       /* edge weight (reinforcement/traversal cost) */
+    uint8_t flags;      /* core CDB_LINK_* state bits; 0 for a plain live edge */
+} cdbs_link;
 
 /* The opaque store handle. Wraps a core cdb_db + a namespace label + an
  * in-handle key->entry index; its layout is PRIVATE to cdbs_abi.c. */
@@ -249,6 +295,70 @@ cdbs_status cdbs_catalog_next(cdbs_store *s, uint64_t after_store_id, cdbs_colle
  *                           table, or a vector / time-series / graph store). */
 cdbs_status cdbs_row_scan_next(cdbs_store *s, uint64_t store_id, uint64_t after_entry,
                                uint64_t *entry_id, uint8_t *buf, size_t cap, size_t *len, int *done);
+
+/* ---- graph / link write + read (ABI 0.6, issue #38) ------------------------ */
+
+/* Defines a link type (creating the link store the first time); commits
+ * immediately, so NOT inside a transaction. `name` is 1..CDBS_MAX_LINK_TYPE_NAME_LEN
+ * bytes. `cardinality` is a CDBS_LINK_CARD_* value (N_M for a general graph).
+ * `enforced`
+ * non-zero rejects an add that would break cardinality. `on_delete` is a
+ * CDBS_LINK_ON_DELETE_* value. The assigned type id is returned via *out_type;
+ * re-defining an existing name returns its id (idempotent). Returns:
+ *   CDBS_OK              defined (or already defined); *out_type set.
+ *   CDBS_E_INVALID_ARG   s / name / out_type NULL, name empty, or s not live.
+ *   CDBS_E_TOO_LARGE     name longer than CDBS_MAX_LINK_TYPE_NAME_LEN.
+ *   CDBS_E_SECURITY      refused on a confidentiality boundary.
+ *   CDBS_E_NOMEM         the core define/commit failed. */
+cdbs_status cdbs_link_define_type(cdbs_store *s, const char *name, size_t nlen, uint32_t cardinality,
+                                  int enforced, uint32_t on_delete, uint64_t *out_type);
+
+/* Looks up a link type by name without defining it, so a later connection can
+ * recover the type id for reads/writes. *found is 0 when no such type exists
+ * (then *out_type is untouched), 1 with *out_type set otherwise. Returns
+ * CDBS_E_INVALID_ARG on NULL/empty/not-live, CDBS_E_TOO_LARGE on an over-long
+ * name, else CDBS_OK (including the not-found case). */
+cdbs_status cdbs_link_find_type(cdbs_store *s, const char *name, size_t nlen, uint64_t *out_type,
+                                int *found);
+
+/* Adds a directed, weighted edge of `type` from (src_store, src_entry) to
+ * (tgt_store, tgt_entry), inside a transaction (atomic: a failure commits
+ * nothing). Returns:
+ *   CDBS_OK              the edge was added (or a removed edge revived).
+ *   CDBS_E_INVALID_ARG   s NULL or not live.
+ *   CDBS_E_NOT_FOUND     an endpoint entry or the type does not exist.
+ *   CDBS_E_EXISTS        the pair is already linked live under this type.
+ *   CDBS_E_SECURITY      an endpoint is on a confidentiality boundary.
+ *   CDBS_E_NOMEM         the core add/commit failed (nothing committed). */
+cdbs_status cdbs_link_add(cdbs_store *s, uint64_t type, uint64_t src_store, uint64_t src_entry,
+                          uint64_t tgt_store, uint64_t tgt_entry, float weight);
+
+/* Removes (tombstones) the live edge of `type` between the two endpoints, inside
+ * a transaction. Returns CDBS_OK on removal, CDBS_E_NOT_FOUND if no live such
+ * edge exists, CDBS_E_INVALID_ARG on NULL/not-live, CDBS_E_SECURITY on a
+ * confidentiality boundary, CDBS_E_NOMEM on a core failure (nothing committed). */
+cdbs_status cdbs_link_remove(cdbs_store *s, uint64_t type, uint64_t src_store, uint64_t src_entry,
+                             uint64_t tgt_store, uint64_t tgt_entry);
+
+/* Reads the next LIVE edge of (entry_store, entry_id) in `direction`
+ * (CDBS_LINK_OUT / _IN), of one `type` (0 = any type), after the `after` cursor
+ * (NULL to start; otherwise pass the previously returned *out). *out receives the
+ * edge and *done is 1 when none remain (then *out is untouched). A tombstoned or
+ * dead-end edge is skipped. Returns:
+ *   CDBS_OK                 an edge was read (*done 0), or none remain (*done 1).
+ *   CDBS_E_INVALID_ARG      s / out / done NULL, s not live, or bad direction.
+ *   CDBS_E_SECURITY         entry_store is a confidentiality boundary.
+ *   CDBS_E_NOMEM            the core read failed. */
+cdbs_status cdbs_link_list_next(cdbs_store *s, uint64_t entry_store, uint64_t entry_id,
+                                int direction, uint64_t type, const cdbs_link *after,
+                                cdbs_link *out, int *done);
+
+/* Reads the next LIVE edge in the whole link store, in forward-index key order,
+ * after the `after` cursor (NULL to start; otherwise the previously returned
+ * *out). *out receives the edge and *done is 1 when none remain. The full-store
+ * graph scan (no per-entry direction). Returns CDBS_OK (with *done),
+ * CDBS_E_INVALID_ARG on NULL/not-live, or CDBS_E_NOMEM on a core failure. */
+cdbs_status cdbs_link_scan_next(cdbs_store *s, const cdbs_link *after, cdbs_link *out, int *done);
 
 #ifdef __cplusplus
 }

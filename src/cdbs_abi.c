@@ -35,6 +35,7 @@
 #include "cdb_doc.h"
 #include "cdb_header.h"
 #include "cdb_index.h"
+#include "cdb_link.h"
 #include "cdb_pager.h"
 #include "cdb_table.h"
 
@@ -128,6 +129,12 @@ static cdbs_status map_core_status(cdb_status st)
         return CDBS_E_BUFFER_TOO_SMALL;
     case CDB_E_INVALID_ARG:
         return CDBS_E_INVALID_ARG; /* a rejected argument, not an internal failure (issue #24) */
+    case CDB_E_STATE:
+        return CDBS_E_INVALID_ARG; /* 0.6: rejected in the current state (e.g. cardinality) */
+    case CDB_E_EXISTS:
+        return CDBS_E_EXISTS; /* 0.6: name/pair already present (e.g. a live link) */
+    case CDB_E_SECURITY:
+        return CDBS_E_SECURITY; /* 0.5/0.6: confidentiality boundary */
     default:
         return CDBS_E_NOMEM;
     }
@@ -984,5 +991,244 @@ cdbs_status cdbs_row_scan_next(cdbs_store *s, uint64_t store_id, uint64_t after_
     *len = blen;
     *done = 0;
     cdb_db_unlock(&s->db);
+    return CDBS_OK;
+}
+
+/* ===================================================================== graph
+ * Graph / link model over the port (ABI 0.6, issue #38): typed, directed,
+ * weighted edges between entries. Read AND write -- the first writable
+ * non-document model. Writes are transactional (atomic: a failure commits
+ * nothing); the db lock is held for every call (re-entrant, so tx_begin nesting
+ * is safe) so a worker-pool task never overlaps another's link mutation. Enclave
+ * endpoints are refused on a confidentiality boundary, mirroring the 0.5 read
+ * surface (a link must never become a side channel into an enclave store). */
+
+/* An endpoint store must be a public, live store. Returns CDBS_OK if so,
+ * CDBS_E_SECURITY if it is an enclave store, CDBS_E_NOT_FOUND if absent/dropped.
+ * The db lock must already be held. */
+static cdbs_status endpoint_public(cdbs_store *s, uint64_t store_id)
+{
+    cdb_store_info info;
+    cdb_status st = cdb_catalog_get_store(&s->db.catalog, store_id, &info);
+    if (st != CDB_OK)
+        return (st == CDB_E_NOT_FOUND) ? CDBS_E_NOT_FOUND : map_core_status(st);
+    if ((info.flags & CDB_STORE_DROPPED) != 0u)
+        return CDBS_E_NOT_FOUND;
+    if (info.domain_id != 0u)
+        return CDBS_E_SECURITY; /* enclave endpoint: never linkable over the port */
+    return CDBS_OK;
+}
+
+/* Project a core cdb_link into the ABI-facing cdbs_link (entry refs only). */
+static void fill_cdbs_link(const cdb_link *in, cdbs_link *out)
+{
+    out->type = in->type;
+    out->src_store = in->source.store;
+    out->src_entry = in->source.entry;
+    out->tgt_store = in->target.store;
+    out->tgt_entry = in->target.entry;
+    out->weight = in->weight;
+    out->flags = in->flags;
+}
+
+/* Build a core cdb_link paging cursor from an ABI cursor (key fields only). */
+static cdb_link cursor_from_cdbs(const cdbs_link *a)
+{
+    cdb_link c;
+    memset(&c, 0, sizeof c);
+    c.type = a->type;
+    c.source = cdb_ref_entry(a->src_store, a->src_entry);
+    c.target = cdb_ref_entry(a->tgt_store, a->tgt_entry);
+    return c;
+}
+
+cdbs_status cdbs_link_define_type(cdbs_store *s, const char *name, size_t nlen, uint32_t cardinality,
+                                  int enforced, uint32_t on_delete, uint64_t *out_type)
+{
+    cdb_status st;
+    uint64_t type = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || name == NULL || out_type == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (nlen == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (nlen > CDBS_MAX_LINK_TYPE_NAME_LEN) /* CWE-190: bound before any core work */
+        return CDBS_E_TOO_LARGE;
+
+    cdb_db_lock(&s->db);
+    /* Self-committing catalog change (not inside a transaction). */
+    st = cdb_link_define_type(&s->db, name, nlen, (unsigned)cardinality, enforced,
+                              (unsigned)on_delete, &type);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return map_core_status(st);
+
+    *out_type = type;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_link_find_type(cdbs_store *s, const char *name, size_t nlen, uint64_t *out_type,
+                                int *found)
+{
+    cdb_status st;
+    uint64_t type = 0;
+    int f = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || name == NULL || out_type == NULL ||
+        found == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (nlen == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (nlen > CDBS_MAX_LINK_TYPE_NAME_LEN)
+        return CDBS_E_TOO_LARGE;
+
+    *found = 0;
+    cdb_db_lock(&s->db);
+    st = cdb_link_find_type(&s->db, name, nlen, &type, &f);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return map_core_status(st);
+
+    if (f) {
+        *out_type = type;
+        *found = 1;
+    }
+    return CDBS_OK;
+}
+
+/* Shared body for add/remove: lock, check both endpoints public, run the op
+ * inside a transaction, commit or abort. `removing` picks cdb_link_remove. */
+static cdbs_status link_mutate(cdbs_store *s, int removing, uint64_t type, uint64_t src_store,
+                              uint64_t src_entry, uint64_t tgt_store, uint64_t tgt_entry,
+                              float weight)
+{
+    cdb_status st;
+    cdbs_status rc;
+    cdb_ref src;
+    cdb_ref tgt;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE)
+        return CDBS_E_INVALID_ARG;
+
+    cdb_db_lock(&s->db);
+
+    rc = endpoint_public(s, src_store);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+    rc = endpoint_public(s, tgt_store);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+
+    src = cdb_ref_entry(src_store, src_entry);
+    tgt = cdb_ref_entry(tgt_store, tgt_entry);
+
+    st = cdb_tx_begin(&s->db, CDB_DURABILITY_DEFAULT);
+    if (st != CDB_OK) {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_NOMEM;
+    }
+    if (removing)
+        st = cdb_link_remove(&s->db, type, src, tgt);
+    else
+        st = cdb_link_add(&s->db, type, src, tgt, weight, 0);
+    if (st != CDB_OK) {
+        (void)cdb_tx_abort(&s->db);
+        cdb_db_unlock(&s->db);
+        return map_core_status(st);
+    }
+    st = cdb_tx_commit(&s->db);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_link_add(cdbs_store *s, uint64_t type, uint64_t src_store, uint64_t src_entry,
+                          uint64_t tgt_store, uint64_t tgt_entry, float weight)
+{
+    return link_mutate(s, 0, type, src_store, src_entry, tgt_store, tgt_entry, weight);
+}
+
+cdbs_status cdbs_link_remove(cdbs_store *s, uint64_t type, uint64_t src_store, uint64_t src_entry,
+                             uint64_t tgt_store, uint64_t tgt_entry)
+{
+    return link_mutate(s, 1, type, src_store, src_entry, tgt_store, tgt_entry, 0.0f);
+}
+
+cdbs_status cdbs_link_list_next(cdbs_store *s, uint64_t entry_store, uint64_t entry_id,
+                                int direction, uint64_t type, const cdbs_link *after,
+                                cdbs_link *out, int *done)
+{
+    cdb_status st;
+    cdbs_status rc;
+    cdb_ref entry;
+    cdb_link one;
+    cdb_link cur;
+    size_t n = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || out == NULL || done == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (direction != CDBS_LINK_OUT && direction != CDBS_LINK_IN)
+        return CDBS_E_INVALID_ARG;
+
+    *done = 0;
+    cdb_db_lock(&s->db);
+
+    rc = endpoint_public(s, entry_store);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        /* A not-found endpoint simply has no links: report done, not an error. */
+        if (rc == CDBS_E_NOT_FOUND) {
+            *done = 1;
+            return CDBS_OK;
+        }
+        return rc;
+    }
+
+    entry = cdb_ref_entry(entry_store, entry_id);
+    if (after != NULL)
+        cur = cursor_from_cdbs(after);
+    st = cdb_link_list(&s->db, entry, direction, type, after ? &cur : NULL, &one, 1u, &n);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return map_core_status(st);
+
+    if (n == 0u) {
+        *done = 1;
+        return CDBS_OK;
+    }
+    fill_cdbs_link(&one, out);
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_link_scan_next(cdbs_store *s, const cdbs_link *after, cdbs_link *out, int *done)
+{
+    cdb_status st;
+    cdb_link one;
+    cdb_link cur;
+    size_t n = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || out == NULL || done == NULL)
+        return CDBS_E_INVALID_ARG;
+
+    *done = 0;
+    if (after != NULL)
+        cur = cursor_from_cdbs(after);
+
+    cdb_db_lock(&s->db);
+    st = cdb_link_scan(&s->db, after ? &cur : NULL, &one, 1u, &n);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return map_core_status(st);
+
+    if (n == 0u) {
+        *done = 1;
+        return CDBS_OK;
+    }
+    fill_cdbs_link(&one, out);
     return CDBS_OK;
 }
