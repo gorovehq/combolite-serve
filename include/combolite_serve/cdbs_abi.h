@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 8u
+#define CDBS_ABI_VERSION_MINOR 9u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -200,6 +200,52 @@ typedef struct cdbs_vec_hit {
 /* Max points per append / range batch (CWE-190 bound; a larger count is rejected
  * with CDBS_E_TOO_LARGE before any work). */
 #define CDBS_MAX_TS_BATCH ((uint32_t)1024u)
+
+/* ---- relational model (ABI 0.9, issue #46) ----------------------------------
+ * The table lane: create a typed table and insert typed rows (write). Rows are
+ * read back through the 0.5 inspection surface (cdbs_row_scan_next). A column has a
+ * name + a value type; a row is a set of (column field id, typed value) pairs the
+ * wrapper encodes to the core canonical row object. Field ids are catalog-assigned,
+ * so cdbs_table_create returns them. Enclave tables are refused (CDBS_E_SECURITY).
+ * Schema evolution, indexes, replace/update/delete are a later slice. */
+
+/* Value/column scalar types crossing the ABI; a subset of the core cdb_value_type.
+ * CDBS_VAL_NULL is only a row value (an absent/null column), never a column type. */
+#define CDBS_VAL_NULL 0u
+#define CDBS_VAL_INT 1u    /* int64 */
+#define CDBS_VAL_F64 2u    /* double */
+#define CDBS_VAL_BOOL 3u   /* int (0/1) */
+#define CDBS_VAL_STRING 4u /* UTF-8 bytes */
+#define CDBS_VAL_BINARY 5u /* opaque bytes */
+
+#define CDBS_MAX_TABLE_COLUMNS ((uint32_t)64u) /* mirrors CDB_TABLE_MAX_COLUMNS */
+
+/* A column in a CREATE: name + value type (CDBS_VAL_* except NULL) + not-null flag. */
+typedef struct cdbs_column {
+    const char *name;
+    size_t name_len;
+    uint32_t type; /* a CDBS_VAL_* value, not CDBS_VAL_NULL */
+    int not_null;
+} cdbs_column;
+
+/* One typed value in a row. For STRING/BINARY, ptr+len hold the bytes (not owned;
+ * copied during encode). i64/f64/boolean are used per `type`; CDBS_VAL_NULL sets
+ * the column null. */
+typedef struct cdbs_value {
+    uint32_t type; /* a CDBS_VAL_* value */
+    int64_t i64;
+    double f64;
+    int boolean;
+    const void *ptr;
+    size_t len;
+} cdbs_value;
+
+/* One (column, value) pair in a row insert, by the column's field id (as returned
+ * from cdbs_table_create). */
+typedef struct cdbs_field_value {
+    uint64_t field_id;
+    cdbs_value value;
+} cdbs_field_value;
 
 /* The opaque store handle. Wraps a core cdb_db + a namespace label + an
  * in-handle key->entry index; its layout is PRIVATE to cdbs_abi.c. */
@@ -515,6 +561,31 @@ cdbs_status cdbs_ts_append(cdbs_store *s, uint64_t ts_store, uint64_t series, co
 cdbs_status cdbs_ts_range(cdbs_store *s, uint64_t ts_store, uint64_t series, int64_t from,
                           int64_t to, int64_t *out_ts, double *out_val, uint32_t max, uint32_t *n,
                           int64_t *next);
+
+/* ---- relational write (ABI 0.9, issue #46) --------------------------------- */
+
+/* Creates a row-layout table named `name` (1..CDBS_MAX_COLLECTION_NAME_LEN bytes)
+ * with `ncols` columns (1..CDBS_MAX_TABLE_COLUMNS), no primary key. Commits
+ * immediately (not in a transaction). The store id is returned via *out_store; if
+ * out_field_ids is non-NULL it receives the catalog-assigned field id of each
+ * column, in order (pass them to cdbs_table_insert). Returns CDBS_OK;
+ * CDBS_E_INVALID_ARG (NULL/empty/not-live/zero ncols/bad or NULL column type/empty
+ * column name), CDBS_E_TOO_LARGE (name or ncols over bound, or a column name over
+ * bound), CDBS_E_EXISTS (name taken), or CDBS_E_NOMEM. */
+cdbs_status cdbs_table_create(cdbs_store *s, const char *name, size_t nlen,
+                              const cdbs_column *cols, uint32_t ncols, uint64_t *out_store,
+                              uint64_t *out_field_ids);
+
+/* Inserts one row into `table_store`: `nfields` (1..CDBS_MAX_TABLE_COLUMNS)
+ * (field_id, value) pairs encoded as the canonical row object. Columns left out get
+ * their defaults (null if none). Inside a transaction; atomic. The new entry id is
+ * returned via *out_entry. Returns CDBS_OK; CDBS_E_INVALID_ARG (NULL/zero nfields/
+ * not-live/bad value type/NULL string-or-binary ptr), CDBS_E_TOO_LARGE (nfields over
+ * bound), CDBS_E_NOT_FOUND (no such table), CDBS_E_SECURITY (enclave), or
+ * CDBS_E_NOMEM. A wrong-type value or unknown/not-null-violating column surfaces the
+ * engine's CDBS_E_INVALID_ARG. */
+cdbs_status cdbs_table_insert(cdbs_store *s, uint64_t table_store, const cdbs_field_value *fields,
+                              uint32_t nfields, uint64_t *out_entry);
 
 #ifdef __cplusplus
 }

@@ -238,3 +238,20 @@ target_compile_options(test_timeseries_chaos PRIVATE ${CDBS_WARNINGS})
 target_link_libraries(test_timeseries_chaos PRIVATE cdbs_abi)
 add_test(NAME test_timeseries_chaos COMMAND test_timeseries_chaos)
 set_tests_properties(test_timeseries_chaos PROPERTIES WILL_FAIL TRUE)
+
+# Relational table lane over the ABI (ABI 0.9, issue #46): write with 0.9, read
+# back with the 0.5 scan surface.
+add_executable(test_relational tests/test_relational.c)
+target_compile_options(test_relational PRIVATE ${CDBS_WARNINGS} ${CDBS_COV_FLAGS})
+target_link_options(test_relational PRIVATE ${CDBS_COV_FLAGS})
+target_link_libraries(test_relational PRIVATE cdbs_abi)
+add_test(NAME test_relational COMMAND test_relational)
+
+# red->green chaos: skip the inserts, so "two rows scanned" must FAIL (proves the
+# read observes the writes).
+add_executable(test_relational_chaos tests/test_relational.c)
+target_compile_definitions(test_relational_chaos PRIVATE CDBS_REL_CHAOS=1)
+target_compile_options(test_relational_chaos PRIVATE ${CDBS_WARNINGS})
+target_link_libraries(test_relational_chaos PRIVATE cdbs_abi)
+add_test(NAME test_relational_chaos COMMAND test_relational_chaos)
+set_tests_properties(test_relational_chaos PROPERTIES WILL_FAIL TRUE)
