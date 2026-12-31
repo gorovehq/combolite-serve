@@ -23,6 +23,10 @@
  */
 #include "combolite_serve/cdbs_abi.h"
 
+#include <assert.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -78,7 +82,13 @@ struct cdbs_store {
     int db_open;       /* 1 once cdb_db_open succeeded (so close calls cdb_db_close) */
     uint64_t store_id; /* the core document pool named by `namespace` */
 
-    /* Caller-owned core config buffers, all heap, outliving the db. */
+    /* One heap arena backs every fixed-size, handle-lifetime buffer below, the
+     * in-handle key-index array, and the namespace string: one malloc, one free.
+     * The typed pointers that follow alias into `mem` -- none is freed on its own.
+     * (Per-key index[i].key strings are dynamic and NOT in the arena.) */
+    uint8_t *mem;
+
+    /* Caller-owned core config buffers, all aliasing `mem`, outliving the db. */
     cdb_db_config cfg;
     uint8_t *arena;
     cdb_pager_node *nodes;
@@ -147,6 +157,33 @@ static cdbs_status map_core_status(cdb_status st)
  * Releases every resource the handle owns, in reverse acquisition order, then
  * frees the handle itself. Safe on a partially-built handle (every field is
  * NULL/zero until acquired). Does NOT read the magic (callers gate on it). */
+/* Debug/runtime leak guard: one counter of live handle arenas (one per open
+ * store). atomic so it is TSan-clean across worker threads. ASan+LeakSanitizer is
+ * the authoritative leak oracle (serve merge gate); this is the belt-and-suspenders
+ * runtime check the arena makes cheap -- a test asserts it returns to 0 after all
+ * stores close, and a store_free double-free of the block trips the assert. */
+static _Atomic size_t g_live_store_arenas = 0;
+
+size_t cdbs_debug_live_stores(void)
+{
+    return atomic_load(&g_live_store_arenas);
+}
+
+/* Reserve `bytes` in the arena at the next slot aligned to `align` (a power of
+ * two). *off advances past the region; *at receives the region's offset. Returns
+ * 0 on any overflow (CWE-190), so the whole layout fails closed. */
+static int arena_reserve(size_t *off, size_t align, size_t bytes, size_t *at)
+{
+    size_t a = (*off + (align - 1u)) & ~(align - 1u);
+    if (a < *off)
+        return 0; /* alignment wrapped */
+    if (bytes > SIZE_MAX - a)
+        return 0; /* region wrapped */
+    *at = a;
+    *off = a + bytes;
+    return 1;
+}
+
 static void store_free(cdbs_store *s)
 {
     size_t i;
@@ -157,35 +194,33 @@ static void store_free(cdbs_store *s)
     if (s->db_open)
         (void)cdb_db_close(&s->db); /* best-effort: we are tearing down regardless */
 
+    /* Per-key index strings are dynamic (kv_put); the index array itself lives in
+     * the arena, so free only the keys, not the array. */
     if (s->index != NULL) {
         for (i = 0; i < s->index_count; i++)
             free(s->index[i].key);
-        free(s->index);
     }
-    free(s->ns);
-    free(s->dec_buf);
-    free(s->enc_buf);
-    free(s->doc_stage);
-    free(s->doc_buffers);
-    free(s->table_buffers);
-    free(s->vec_buffers);
-    free(s->vec_work);
-    free(s->cat_page);
-    free(s->cat_entries);
-    free(s->cat_work_bytes);
-    free(s->record_buf);
-    free(s->free_list);
-    free(s->nodes);
-    free(s->arena);
+
+    /* One arena backs every fixed-size handle buffer + the namespace string: one
+     * free. mem is NULL on a partial-alloc failure (never counted). */
+    if (s->mem != NULL) {
+        size_t prev = atomic_fetch_sub(&g_live_store_arenas, 1u);
+        assert(prev > 0u); /* double-free / use-after-free of the arena */
+        (void)prev;
+        free(s->mem);
+    }
 
     s->magic = CDBS_STORE_MAGIC_DEAD;
     free(s);
 }
 
-/* Allocates the core config buffers and wires cfg. Returns CDBS_OK or
+/* Allocates one arena for every fixed-size handle buffer + the key-index array +
+ * the namespace string, carves the aliases into it, and wires cfg. One malloc,
+ * one free (store_free), one partial-failure branch. Returns CDBS_OK or
  * CDBS_E_NOMEM (caller tears the handle down on failure). */
-static cdbs_status store_alloc_buffers(cdbs_store *s)
+static cdbs_status store_alloc_buffers(cdbs_store *s, const char *ns, size_t ns_len)
 {
+    const size_t align = _Alignof(max_align_t);
     const size_t page = CDBS_PAGE;
     const size_t node_cap = 128u;
     const size_t free_cap = 4096u;
@@ -204,9 +239,14 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
     size_t doc_bufs_sz;
     size_t table_bufs_sz;
     size_t doc_stage_sz = 8u * page;
+    size_t nodes_sz, free_sz, cat_entries_sz, index_sz, ns_sz;
+    size_t total = 0;
+    size_t o_arena, o_nodes, o_free, o_rec, o_catw, o_cate, o_catp, o_doc, o_tab, o_vb, o_vw, o_ds,
+        o_enc, o_dec, o_idx, o_ns;
+    uint8_t *mem;
 
     /* All sizes below are built from compile-time constants bounded well under
-     * SIZE_MAX; the checked add is defense in depth (CWE-190). */
+     * SIZE_MAX; the checked reserve is defense in depth (CWE-190). */
     arena_size = (node_cap * 2u + 2u) * page;
     if (!cdbs_add_size(doc_max, 2u * page, &record_sz))
         return CDBS_E_NOMEM;
@@ -225,31 +265,64 @@ static cdbs_status store_alloc_buffers(cdbs_store *s)
      * CDB_VEC_MAX_K). */
     const size_t vec_bufs_sz = 3u * page;
     const size_t vec_work_sz = cdb_vec_work_size(CDB_VEC_F32, CDBS_MAX_VEC_DIMS, CDBS_MAX_VEC_K);
-
-    s->arena = malloc(arena_size);
-    s->nodes = calloc(node_cap, sizeof *s->nodes);
-    s->free_list = calloc(free_cap, sizeof *s->free_list);
-    s->record_buf = malloc(record_sz);
-    s->cat_work_bytes = malloc(cat_work_sz);
-    s->cat_entries = calloc(cat_entries_cap, sizeof *s->cat_entries);
-    s->cat_page = malloc(page);
-    s->doc_buffers = malloc(doc_bufs_sz);
-    s->table_buffers = malloc(table_bufs_sz);
-    s->vec_buffers = malloc(vec_bufs_sz);
-    s->vec_work = malloc(vec_work_sz);
-    s->doc_stage = malloc(doc_stage_sz);
-    s->enc_cap = doc_max;
-    s->enc_buf = malloc(s->enc_cap);
-    s->dec_cap = doc_max;
-    s->dec_buf = malloc(s->dec_cap);
-    s->index = calloc(CDBS_MAX_KEYS, sizeof *s->index);
-
-    if (s->arena == NULL || s->nodes == NULL || s->free_list == NULL || s->record_buf == NULL ||
-        s->cat_work_bytes == NULL || s->cat_entries == NULL || s->cat_page == NULL ||
-        s->doc_buffers == NULL || s->table_buffers == NULL || s->vec_buffers == NULL ||
-        s->vec_work == NULL || s->doc_stage == NULL ||
-        s->enc_buf == NULL || s->dec_buf == NULL || s->index == NULL)
+    nodes_sz = node_cap * sizeof(cdb_pager_node);
+    free_sz = free_cap * sizeof(cdb_free_extent);
+    cat_entries_sz = cat_entries_cap * sizeof(cdb_index_entry);
+    index_sz = (size_t)CDBS_MAX_KEYS * sizeof(cdbs_key_slot);
+    if (!cdbs_add_size(ns_len, 1u, &ns_sz)) /* +1 for the NUL terminator */
         return CDBS_E_NOMEM;
+
+    /* One contiguous layout: each region aligned to max_align_t so a typed alias
+     * (pager nodes, index entries, key slots) is correctly aligned. Any overflow
+     * fails the whole layout closed, before the single malloc. */
+    if (!arena_reserve(&total, align, arena_size, &o_arena)
+        || !arena_reserve(&total, align, nodes_sz, &o_nodes)
+        || !arena_reserve(&total, align, free_sz, &o_free)
+        || !arena_reserve(&total, align, record_sz, &o_rec)
+        || !arena_reserve(&total, align, cat_work_sz, &o_catw)
+        || !arena_reserve(&total, align, cat_entries_sz, &o_cate)
+        || !arena_reserve(&total, align, page, &o_catp)
+        || !arena_reserve(&total, align, doc_bufs_sz, &o_doc)
+        || !arena_reserve(&total, align, table_bufs_sz, &o_tab)
+        || !arena_reserve(&total, align, vec_bufs_sz, &o_vb)
+        || !arena_reserve(&total, align, vec_work_sz, &o_vw)
+        || !arena_reserve(&total, align, doc_stage_sz, &o_ds)
+        || !arena_reserve(&total, align, doc_max, &o_enc)
+        || !arena_reserve(&total, align, doc_max, &o_dec)
+        || !arena_reserve(&total, align, index_sz, &o_idx)
+        || !arena_reserve(&total, align, ns_sz, &o_ns))
+        return CDBS_E_NOMEM;
+
+    mem = malloc(total);
+    if (mem == NULL)
+        return CDBS_E_NOMEM;
+    memset(mem, 0, total); /* zeroes the former calloc regions (nodes/free/entries/index) */
+    s->mem = mem;
+    atomic_fetch_add(&g_live_store_arenas, 1u);
+
+    s->arena = mem + o_arena;
+    s->nodes = (cdb_pager_node *)(void *)(mem + o_nodes);
+    s->free_list = (cdb_free_extent *)(void *)(mem + o_free);
+    s->record_buf = mem + o_rec;
+    s->cat_work_bytes = mem + o_catw;
+    s->cat_entries = (cdb_index_entry *)(void *)(mem + o_cate);
+    s->cat_page = mem + o_catp;
+    s->doc_buffers = mem + o_doc;
+    s->table_buffers = mem + o_tab;
+    s->vec_buffers = mem + o_vb;
+    s->vec_work = mem + o_vw;
+    s->doc_stage = mem + o_ds;
+    s->enc_buf = mem + o_enc;
+    s->enc_cap = doc_max;
+    s->dec_buf = mem + o_dec;
+    s->dec_cap = doc_max;
+    s->index = (cdbs_key_slot *)(void *)(mem + o_idx);
+
+    /* The namespace label lives in the arena too (one free). */
+    s->ns = (char *)(mem + o_ns);
+    memcpy(s->ns, ns, ns_len);
+    s->ns[ns_len] = '\0';
+    s->ns_len = ns_len;
 
     memset(&s->cfg, 0, sizeof s->cfg);
     s->cfg.pager.arena = s->arena;
@@ -420,20 +493,11 @@ cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *name
         return CDBS_E_NOMEM;
     s->magic = CDBS_STORE_MAGIC_LIVE;
 
-    /* Owned namespace copy (NUL-terminated). ns_len bounded above, +1 cannot
-     * overflow (CWE-190). */
-    s->ns = malloc(ns_len + 1u);
-    if (s->ns == NULL) {
-        store_free(s);
-        return CDBS_E_NOMEM;
-    }
-    memcpy(s->ns, namespace, ns_len);
-    s->ns[ns_len] = '\0';
-    s->ns_len = ns_len;
-
-    rc = store_alloc_buffers(s);
+    /* One arena backs every handle buffer, the key index, and the namespace copy
+     * (stored NUL-terminated); ns_len is bounded above. */
+    rc = store_alloc_buffers(s, namespace, ns_len);
     if (rc != CDBS_OK) {
-        store_free(s); /* releases the partial acquisitions */
+        store_free(s); /* releases the arena if it was allocated */
         return rc;
     }
 

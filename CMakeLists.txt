@@ -203,3 +203,22 @@ target_compile_options(test_vector_chaos PRIVATE ${CDBS_WARNINGS})
 target_link_libraries(test_vector_chaos PRIVATE cdbs_abi)
 add_test(NAME test_vector_chaos COMMAND test_vector_chaos)
 set_tests_properties(test_vector_chaos PROPERTIES WILL_FAIL TRUE)
+
+# Single-arena store handle leak gate (refactor_serve-store-arena).
+add_executable(test_store_arena tests/test_store_arena.c)
+target_compile_options(test_store_arena PRIVATE ${CDBS_WARNINGS} ${CDBS_COV_FLAGS})
+target_link_options(test_store_arena PRIVATE ${CDBS_COV_FLAGS})
+target_link_libraries(test_store_arena PRIVATE cdbs_abi)
+add_test(NAME test_store_arena COMMAND test_store_arena)
+
+# red->green chaos: leak one store (skip its close), so "live arenas back to
+# baseline" must FAIL (proves the counter observes a never-freed arena). Leak
+# detection is disabled on this target so the deterministic assert is the failure,
+# not an ASan abort.
+add_executable(test_store_arena_chaos tests/test_store_arena.c)
+target_compile_definitions(test_store_arena_chaos PRIVATE CDBS_ARENA_CHAOS=1)
+target_compile_options(test_store_arena_chaos PRIVATE ${CDBS_WARNINGS})
+target_link_libraries(test_store_arena_chaos PRIVATE cdbs_abi)
+add_test(NAME test_store_arena_chaos COMMAND test_store_arena_chaos)
+set_tests_properties(test_store_arena_chaos PROPERTIES WILL_FAIL TRUE
+                     ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
