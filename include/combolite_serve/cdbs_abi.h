@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 7u
+#define CDBS_ABI_VERSION_MINOR 8u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -180,6 +180,26 @@ typedef struct cdbs_vec_hit {
     uint64_t source_entry; /* embedded-from entry id (0 if none) */
     uint32_t source_state; /* a CDBS_VEC_SOURCE_* value */
 } cdbs_vec_hit;
+
+/* ---- time-series model (ABI 0.8, issue #44) ---------------------------------
+ * The metric lane: a time-series store holds series; each series here carries one
+ * f64 field (the common "metric" case). Write = create store, create/find a series,
+ * append (timestamp, value) points. Read = range over a time window. Points cross
+ * the ABI as parallel int64 timestamp + double value arrays; the wrapper encodes
+ * each to the core canonical point object {field 1: f64} and decodes it back. Multi-
+ * field series, tags, and series enumeration are a later slice. Enclave stores are
+ * refused on the confidentiality boundary (CDBS_E_SECURITY). */
+
+/* Timestamp precision of a series; mirrors the core cdb_ts_precision. A series'
+ * timestamps are integer ticks of this unit. */
+#define CDBS_TS_SECONDS 0u
+#define CDBS_TS_MILLIS 1u
+#define CDBS_TS_MICROS 2u
+#define CDBS_TS_NANOS 3u
+
+/* Max points per append / range batch (CWE-190 bound; a larger count is rejected
+ * with CDBS_E_TOO_LARGE before any work). */
+#define CDBS_MAX_TS_BATCH ((uint32_t)1024u)
 
 /* The opaque store handle. Wraps a core cdb_db + a namespace label + an
  * in-handle key->entry index; its layout is PRIVATE to cdbs_abi.c. */
@@ -455,6 +475,46 @@ cdbs_status cdbs_vec_search(cdbs_store *s, uint64_t vec_store, const float *quer
  * collection), CDBS_E_SECURITY (enclave), or CDBS_E_NOMEM. */
 cdbs_status cdbs_vec_scan_next(cdbs_store *s, uint64_t vec_store, uint64_t after,
                                uint64_t *out_entry, int *done);
+
+/* ---- time-series write + read (ABI 0.8, issue #44) ------------------------- */
+
+/* Creates a time-series store named `name` (1..CDBS_MAX_COLLECTION_NAME_LEN bytes).
+ * Late points are accepted (CDB_TS_LATE_ACCEPT). Commits immediately (not in a
+ * transaction). The store id is returned via *out_store. Returns CDBS_OK;
+ * CDBS_E_INVALID_ARG (NULL/empty/not-live), CDBS_E_TOO_LARGE (name over bound),
+ * CDBS_E_EXISTS (name taken), or CDBS_E_NOMEM. */
+cdbs_status cdbs_ts_create(cdbs_store *s, const char *name, size_t nlen, uint64_t *out_store);
+
+/* Resolves the series named `name` (1..CDBS_MAX_COLLECTION_NAME_LEN bytes) in
+ * `ts_store`, with no tags and a single f64 field (id 1) at timestamp `precision`
+ * (CDBS_TS_*). If `create` is non-zero, creates it when missing (inside a
+ * transaction) and *created reports whether it did; if 0, an absent series is
+ * CDBS_E_NOT_FOUND (read-only lookup). The series id is returned via *out_series;
+ * *created may be NULL. Returns CDBS_OK; CDBS_E_INVALID_ARG (NULL/empty/not-live/
+ * bad precision), CDBS_E_TOO_LARGE (name over bound), CDBS_E_NOT_FOUND (no such
+ * store, or missing series without create), CDBS_E_SECURITY (enclave), CDBS_E_NOMEM. */
+cdbs_status cdbs_ts_series(cdbs_store *s, uint64_t ts_store, const char *name, size_t nlen,
+                           uint32_t precision, int create, uint64_t *out_series, int *created);
+
+/* Appends `n` points (1..CDBS_MAX_TS_BATCH) to `series` in `ts_store`: point i is
+ * (ts[i], vals[i]) encoded as the canonical object {1: f64(vals[i])}. Inside a
+ * transaction; atomic -- nothing is written if any point is refused. Returns
+ * CDBS_OK; CDBS_E_INVALID_ARG (NULL/zero n/not-live), CDBS_E_TOO_LARGE (n over
+ * bound), CDBS_E_NOT_FOUND (no such store/series), CDBS_E_STATE (a point too late
+ * under the store's mode), CDBS_E_SECURITY (enclave), or CDBS_E_NOMEM. */
+cdbs_status cdbs_ts_append(cdbs_store *s, uint64_t ts_store, uint64_t series, const int64_t *ts,
+                           const double *vals, uint32_t n);
+
+/* Reads committed points of `series` with from <= ts < to, oldest first: up to
+ * `max` (1..CDBS_MAX_TS_BATCH) into the caller's out_ts[]/out_val[] arrays, the
+ * count into *n, and the continuation timestamp into *next (== to when drained).
+ * Each point's f64 field 1 is decoded; a point missing it yields 0.0. Returns
+ * CDBS_OK; CDBS_E_INVALID_ARG (NULL/zero max/not-live), CDBS_E_TOO_LARGE (max over
+ * bound), CDBS_E_NOT_FOUND (no such store/series), CDBS_E_SECURITY (enclave),
+ * CDBS_E_NOMEM. */
+cdbs_status cdbs_ts_range(cdbs_store *s, uint64_t ts_store, uint64_t series, int64_t from,
+                          int64_t to, int64_t *out_ts, double *out_val, uint32_t max, uint32_t *n,
+                          int64_t *next);
 
 #ifdef __cplusplus
 }

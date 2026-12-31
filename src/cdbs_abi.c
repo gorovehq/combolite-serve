@@ -42,6 +42,7 @@
 #include "cdb_link.h"
 #include "cdb_pager.h"
 #include "cdb_table.h"
+#include "cdb_ts.h"
 #include "cdb_vec.h"
 
 /* Handle validity sentinels: a live handle carries LIVE; close poisons to DEAD.
@@ -102,6 +103,8 @@ struct cdbs_store {
     uint8_t *table_buffers; /* lets cdb_table_* run on this db (#19 read API) */
     uint8_t *vec_buffers;   /* three page buffers for cdb_vec_* (#40 vector ABI 0.7) */
     uint8_t *vec_work;      /* scratch for the vector approx/graph path (#40) */
+    uint8_t *ts_buffers;    /* three page buffers for cdb_ts_* (#44 time-series ABI 0.8) */
+    uint8_t *ts_work;       /* decoded-block scratch for the time-series path (#44) */
 
     /* Serve work buffers: encode (build the doc body) and decode (cdb_doc_get). */
     uint8_t *enc_buf;
@@ -241,8 +244,8 @@ static cdbs_status store_alloc_buffers(cdbs_store *s, const char *ns, size_t ns_
     size_t doc_stage_sz = 8u * page;
     size_t nodes_sz, free_sz, cat_entries_sz, index_sz, ns_sz;
     size_t total = 0;
-    size_t o_arena, o_nodes, o_free, o_rec, o_catw, o_cate, o_catp, o_doc, o_tab, o_vb, o_vw, o_ds,
-        o_enc, o_dec, o_idx, o_ns;
+    size_t o_arena, o_nodes, o_free, o_rec, o_catw, o_cate, o_catp, o_doc, o_tab, o_vb, o_vw, o_tsb,
+        o_tsw, o_ds, o_enc, o_dec, o_idx, o_ns;
     uint8_t *mem;
 
     /* All sizes below are built from compile-time constants bounded well under
@@ -265,6 +268,9 @@ static cdbs_status store_alloc_buffers(cdbs_store *s, const char *ns, size_t ns_
      * CDB_VEC_MAX_K). */
     const size_t vec_bufs_sz = 3u * page;
     const size_t vec_work_sz = cdb_vec_work_size(CDB_VEC_F32, CDBS_MAX_VEC_DIMS, CDBS_MAX_VEC_K);
+    /* Time-series lane (#44): three page buffers + decoded-block scratch. */
+    const size_t ts_bufs_sz = 3u * page;
+    const size_t ts_work_sz = cdb_ts_work_size();
     nodes_sz = node_cap * sizeof(cdb_pager_node);
     free_sz = free_cap * sizeof(cdb_free_extent);
     cat_entries_sz = cat_entries_cap * sizeof(cdb_index_entry);
@@ -286,6 +292,8 @@ static cdbs_status store_alloc_buffers(cdbs_store *s, const char *ns, size_t ns_
         || !arena_reserve(&total, align, table_bufs_sz, &o_tab)
         || !arena_reserve(&total, align, vec_bufs_sz, &o_vb)
         || !arena_reserve(&total, align, vec_work_sz, &o_vw)
+        || !arena_reserve(&total, align, ts_bufs_sz, &o_tsb)
+        || !arena_reserve(&total, align, ts_work_sz, &o_tsw)
         || !arena_reserve(&total, align, doc_stage_sz, &o_ds)
         || !arena_reserve(&total, align, doc_max, &o_enc)
         || !arena_reserve(&total, align, doc_max, &o_dec)
@@ -311,6 +319,8 @@ static cdbs_status store_alloc_buffers(cdbs_store *s, const char *ns, size_t ns_
     s->table_buffers = mem + o_tab;
     s->vec_buffers = mem + o_vb;
     s->vec_work = mem + o_vw;
+    s->ts_buffers = mem + o_tsb;
+    s->ts_work = mem + o_tsw;
     s->doc_stage = mem + o_ds;
     s->enc_buf = mem + o_enc;
     s->enc_cap = doc_max;
@@ -343,6 +353,9 @@ static cdbs_status store_alloc_buffers(cdbs_store *s, const char *ns, size_t ns_
     s->cfg.vec_buffers = s->vec_buffers;
     s->cfg.vec_work = s->vec_work;
     s->cfg.vec_work_size = vec_work_sz;
+    s->cfg.ts_buffers = s->ts_buffers;
+    s->cfg.ts_work = s->ts_work;
+    s->cfg.ts_work_size = ts_work_sz;
     s->cfg.doc_max = doc_max;
     s->cfg.doc_stage = s->doc_stage;
     s->cfg.doc_stage_size = doc_stage_sz;
@@ -1526,5 +1539,238 @@ cdbs_status cdbs_vec_scan_next(cdbs_store *s, uint64_t vec_store, uint64_t after
         *done = 1;
     else
         *out_entry = entry;
+    return CDBS_OK;
+}
+
+/* =============================================================== time-series
+ * Time-series metric lane over the port (ABI 0.8, issue #44): a store holds
+ * series; each series here carries one f64 field (id 1). Points cross the ABI as
+ * parallel int64 ts + double value arrays and are encoded to / decoded from the
+ * core canonical point object {1: f64}. Writes are transactional; the db lock is
+ * held for every call; enclave stores are refused (endpoint_public). */
+
+/* Encode one metric value as the canonical point object {1: f64(v)}. */
+static cdbs_status encode_ts_f64(double v, uint8_t *buf, size_t cap, size_t *out_len)
+{
+    cdb_value_writer w;
+    cdb_value_writer_init(&w, buf, cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    if (cdb_value_begin_object(&w) != CDB_OK || cdb_value_field(&w, 1u) != CDB_OK
+        || cdb_value_write_f64(&w, v) != CDB_OK || cdb_value_end_object(&w) != CDB_OK)
+        return CDBS_E_INVALID_ARG;
+    *out_len = cdb_value_writer_len(&w);
+    return CDBS_OK;
+}
+
+/* Decode field 1 of a point object as f64; a missing/other-typed field is 0.0
+ * (int is read tolerantly). `buf`+`off`, `len` bytes is one encoded point. */
+static double decode_ts_f64(const uint8_t *buf, size_t off, size_t len)
+{
+    cdb_value obj, fld;
+    int found = 0;
+    if (cdb_value_read(buf + off, len, CDB_ORDER_LITTLE, &obj) != CDB_OK)
+        return 0.0;
+    if (cdb_value_object_get(&obj, CDB_ORDER_LITTLE, 1u, &fld, &found) != CDB_OK || !found)
+        return 0.0;
+    if (fld.type == CDB_TYPE_F64)
+        return fld.as.f64;
+    if (fld.type == CDB_TYPE_INT)
+        return (double)fld.as.i64;
+    return 0.0;
+}
+
+cdbs_status cdbs_ts_create(cdbs_store *s, const char *name, size_t nlen, uint64_t *out_store)
+{
+    cdb_status st;
+    uint64_t id = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || name == NULL || out_store == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (nlen == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (nlen > CDBS_MAX_COLLECTION_NAME_LEN)
+        return CDBS_E_TOO_LARGE;
+
+    cdb_db_lock(&s->db);
+    st = cdb_ts_create(&s->db, name, nlen, CDB_TS_LATE_ACCEPT, 0, &id); /* self-committing */
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return map_core_status(st);
+
+    *out_store = id;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_ts_series(cdbs_store *s, uint64_t ts_store, const char *name, size_t nlen,
+                           uint32_t precision, int create, uint64_t *out_series, int *created)
+{
+    cdb_ts_def def;
+    cdb_status st;
+    cdbs_status rc;
+    uint64_t series = 0;
+    int made = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || name == NULL || out_series == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (nlen == 0u || precision > CDBS_TS_NANOS)
+        return CDBS_E_INVALID_ARG;
+    if (nlen > CDBS_MAX_COLLECTION_NAME_LEN)
+        return CDBS_E_TOO_LARGE;
+
+    memset(&def, 0, sizeof def);
+    def.precision = (uint8_t)precision;
+    def.window = 0;          /* 0 = one hour (the core default) */
+    def.change_of_value = 0; /* store every point */
+    def.nfields = 1u;
+    def.fields[0].id = 1u;
+    def.fields[0].type = (uint8_t)CDB_TYPE_F64;
+
+    cdb_db_lock(&s->db);
+    rc = endpoint_public(s, ts_store);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+    if (create) {
+        st = cdb_tx_begin(&s->db, CDB_DURABILITY_DEFAULT);
+        if (st != CDB_OK) {
+            cdb_db_unlock(&s->db);
+            return CDBS_E_NOMEM;
+        }
+        st = cdb_ts_series(&s->db, ts_store, name, nlen, NULL, 0, &def, &series, &made);
+        if (st != CDB_OK) {
+            (void)cdb_tx_abort(&s->db);
+            cdb_db_unlock(&s->db);
+            return map_core_status(st);
+        }
+        st = cdb_tx_commit(&s->db);
+        cdb_db_unlock(&s->db);
+        if (st != CDB_OK)
+            return CDBS_E_NOMEM;
+    } else {
+        /* Read-only lookup: no def, no transaction; missing is CDBS_E_NOT_FOUND. */
+        st = cdb_ts_series(&s->db, ts_store, name, nlen, NULL, 0, NULL, &series, &made);
+        cdb_db_unlock(&s->db);
+        if (st != CDB_OK)
+            return map_core_status(st);
+    }
+
+    *out_series = series;
+    if (created != NULL)
+        *created = made;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_ts_append(cdbs_store *s, uint64_t ts_store, uint64_t series, const int64_t *ts,
+                           const double *vals, uint32_t n)
+{
+    cdb_status st;
+    cdbs_status rc;
+    uint32_t i;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || ts == NULL || vals == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (n == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (n > CDBS_MAX_TS_BATCH)
+        return CDBS_E_TOO_LARGE;
+
+    cdb_db_lock(&s->db);
+    rc = endpoint_public(s, ts_store);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+    st = cdb_tx_begin(&s->db, CDB_DURABILITY_DEFAULT);
+    if (st != CDB_OK) {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_NOMEM;
+    }
+    /* One point at a time into a small reused buffer: O(1) scratch, all in one
+     * transaction so the batch is atomic (any refusal aborts the whole append). */
+    for (i = 0; i < n; i++) {
+        uint8_t pbuf[64];
+        size_t plen = 0;
+        cdb_ts_in in;
+        rc = encode_ts_f64(vals[i], pbuf, sizeof pbuf, &plen);
+        if (rc != CDBS_OK) {
+            (void)cdb_tx_abort(&s->db);
+            cdb_db_unlock(&s->db);
+            return rc;
+        }
+        in.ts = ts[i];
+        in.use_clock = 0;
+        in.values = pbuf;
+        in.len = plen;
+        st = cdb_ts_append(&s->db, ts_store, series, &in, 1u);
+        if (st != CDB_OK) {
+            (void)cdb_tx_abort(&s->db);
+            cdb_db_unlock(&s->db);
+            return map_core_status(st);
+        }
+    }
+    st = cdb_tx_commit(&s->db);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_ts_range(cdbs_store *s, uint64_t ts_store, uint64_t series, int64_t from,
+                          int64_t to, int64_t *out_ts, double *out_val, uint32_t max, uint32_t *n,
+                          int64_t *next)
+{
+    enum { CHUNK = 128 };
+    uint8_t buf[CHUNK * 64];
+    cdb_ts_row rows[CHUNK];
+    cdb_status st;
+    cdbs_status rc;
+    uint32_t total = 0;
+    int64_t cur = from;
+    int64_t nxt = to;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || out_ts == NULL || out_val == NULL
+        || n == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (max == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (max > CDBS_MAX_TS_BATCH)
+        return CDBS_E_TOO_LARGE;
+
+    *n = 0;
+    cdb_db_lock(&s->db);
+    rc = endpoint_public(s, ts_store);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+    /* Fill the caller's arrays in bounded internal chunks (O(1) stack). */
+    while (total < max) {
+        size_t want = (size_t)(max - total);
+        size_t got = 0;
+        size_t j;
+        int64_t step = to;
+        if (want > (size_t)CHUNK)
+            want = (size_t)CHUNK;
+        st = cdb_ts_range(&s->db, ts_store, series, cur, to, buf, sizeof buf, rows, want, &got,
+                          &step);
+        if (st != CDB_OK) {
+            cdb_db_unlock(&s->db);
+            return map_core_status(st);
+        }
+        for (j = 0; j < got; j++) {
+            out_ts[total] = rows[j].ts;
+            out_val[total] = decode_ts_f64(buf, rows[j].off, rows[j].len);
+            total++;
+        }
+        nxt = step;
+        if (got == 0u || step >= to)
+            break;
+        cur = step;
+    }
+    cdb_db_unlock(&s->db);
+
+    *n = total;
+    if (next != NULL)
+        *next = nxt;
     return CDBS_OK;
 }
