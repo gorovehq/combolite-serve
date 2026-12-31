@@ -187,3 +187,19 @@ target_compile_options(test_graph_chaos PRIVATE ${CDBS_WARNINGS})
 target_link_libraries(test_graph_chaos PRIVATE cdbs_abi)
 add_test(NAME test_graph_chaos COMMAND test_graph_chaos)
 set_tests_properties(test_graph_chaos PROPERTIES WILL_FAIL TRUE)
+
+# Vector model over the ABI (ABI 0.7, issue #40).
+add_executable(test_vector tests/test_vector.c)
+target_compile_options(test_vector PRIVATE ${CDBS_WARNINGS} ${CDBS_COV_FLAGS})
+target_link_options(test_vector PRIVATE ${CDBS_COV_FLAGS})
+target_link_libraries(test_vector PRIVATE cdbs_abi)
+add_test(NAME test_vector COMMAND test_vector)
+
+# red->green chaos: the same test with the delete skipped, so the "two vectors
+# remain after delete" assertion must FAIL (proves it observes the removal).
+add_executable(test_vector_chaos tests/test_vector.c)
+target_compile_definitions(test_vector_chaos PRIVATE CDBS_VEC_CHAOS=1)
+target_compile_options(test_vector_chaos PRIVATE ${CDBS_WARNINGS})
+target_link_libraries(test_vector_chaos PRIVATE cdbs_abi)
+add_test(NAME test_vector_chaos COMMAND test_vector_chaos)
+set_tests_properties(test_vector_chaos PROPERTIES WILL_FAIL TRUE)

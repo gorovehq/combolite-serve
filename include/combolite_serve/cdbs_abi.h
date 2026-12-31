@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 6u
+#define CDBS_ABI_VERSION_MINOR 7u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -139,6 +139,47 @@ typedef struct cdbs_link {
     float weight;       /* edge weight (reinforcement/traversal cost) */
     uint8_t flags;      /* core CDB_LINK_* state bits; 0 for a plain live edge */
 } cdbs_link;
+
+/* ---- vector model (ABI 0.7, issue #40) --------------------------------------
+ * The vector lane: create a collection, insert/delete f32 vectors, and read by
+ * k-nearest-neighbour search or a full live scan. Read AND write. Vectors cross
+ * the ABI as plain host-order float arrays; the wrapper encodes them to the core
+ * canonical vector value. Element type is fixed to f32 here (the common case);
+ * f16/bf16/i8/binary are a later slice. Enclave collections are refused on a
+ * confidentiality boundary (CDBS_E_SECURITY), as elsewhere. */
+
+/* Base distance measure for a collection; mirrors the core CDB_VEC_* values.
+ * One of these must be passed to cdbs_vec_create (there is no query-only BASE
+ * here -- a collection needs a concrete measure). */
+#define CDBS_VEC_MEASURE_COSINE 1u /* 1 - cosine similarity */
+#define CDBS_VEC_MEASURE_DOT 2u    /* -dot product */
+
+/* Bounds on the untrusted shape parameters (CWE-190): a value strictly greater
+ * is rejected with CDBS_E_TOO_LARGE / CDBS_E_INVALID_ARG before any work. */
+#define CDBS_MAX_VEC_DIMS ((uint32_t)4096u)
+#define CDBS_MAX_VEC_K ((uint32_t)256u)
+/* Embedding-model name + version are REQUIRED on a collection (spec 7.3, core
+ * CDB_VEC_MODEL_MAX): a vector is only meaningful paired with the model that made
+ * it. Each is 1..CDBS_MAX_VEC_MODEL_LEN bytes. */
+#define CDBS_MAX_VEC_MODEL_LEN ((size_t)64u)
+
+/* The source state of a search hit; mirrors the core CDB_VEC_SOURCE_* values. */
+#define CDBS_VEC_SOURCE_NONE 0u
+#define CDBS_VEC_SOURCE_CURRENT 1u
+#define CDBS_VEC_SOURCE_OUTDATED 2u
+#define CDBS_VEC_SOURCE_DELETED 3u
+#define CDBS_VEC_SOURCE_UNCHECKED 4u
+
+/* One k-NN search result. Caller-owned (stack/array) output. `distance` is under
+ * the collection's base measure, smaller = closer. The source fields describe the
+ * document a vector was embedded from (all 0 / NONE when the vector has none). */
+typedef struct cdbs_vec_hit {
+    uint64_t entry;        /* the vector's entry id */
+    double distance;       /* distance under the base measure; smaller is closer */
+    uint64_t source_store; /* embedded-from store id (0 if none) */
+    uint64_t source_entry; /* embedded-from entry id (0 if none) */
+    uint32_t source_state; /* a CDBS_VEC_SOURCE_* value */
+} cdbs_vec_hit;
 
 /* The opaque store handle. Wraps a core cdb_db + a namespace label + an
  * in-handle key->entry index; its layout is PRIVATE to cdbs_abi.c. */
@@ -359,6 +400,54 @@ cdbs_status cdbs_link_list_next(cdbs_store *s, uint64_t entry_store, uint64_t en
  * graph scan (no per-entry direction). Returns CDBS_OK (with *done),
  * CDBS_E_INVALID_ARG on NULL/not-live, or CDBS_E_NOMEM on a core failure. */
 cdbs_status cdbs_link_scan_next(cdbs_store *s, const cdbs_link *after, cdbs_link *out, int *done);
+
+/* ---- vector write + read (ABI 0.7, issue #40) ------------------------------ */
+
+/* Creates an f32 vector collection named `name` (1..CDBS_MAX_COLLECTION_NAME_LEN
+ * bytes) with `dims` dimensions (1..CDBS_MAX_VEC_DIMS) and base `measure`
+ * (CDBS_VEC_MEASURE_*). The embedding `model` name and `model_version` are REQUIRED
+ * (spec 7.3): a vector is only meaningful paired with the model that produced it;
+ * each is 1..CDBS_MAX_VEC_MODEL_LEN bytes. Commits immediately (not inside a
+ * transaction). The new collection's store id is returned via *out_store (pass it
+ * to insert/search/scan). Returns CDBS_OK; CDBS_E_INVALID_ARG (NULL/empty/not-live/
+ * bad measure/zero dims/NULL/empty model or version), CDBS_E_TOO_LARGE (name, dims,
+ * model or version over bound), CDBS_E_EXISTS (name taken), or CDBS_E_NOMEM. */
+cdbs_status cdbs_vec_create(cdbs_store *s, const char *name, size_t nlen, uint32_t dims,
+                            uint32_t measure, const char *model, size_t model_len,
+                            const char *model_version, size_t model_version_len,
+                            uint64_t *out_store);
+
+/* Inserts the `dims`-dimensional f32 `vec` into collection `vec_store` (inside a
+ * transaction; atomic). The new entry id is returned via *out_entry. The vector
+ * is encoded to the core canonical form; `dims` must match the collection. Returns
+ * CDBS_OK; CDBS_E_INVALID_ARG (NULL/not-live/zero dims/shape mismatch),
+ * CDBS_E_TOO_LARGE (dims over bound), CDBS_E_NOT_FOUND (no such collection),
+ * CDBS_E_SECURITY (enclave collection), or CDBS_E_NOMEM. */
+cdbs_status cdbs_vec_insert(cdbs_store *s, uint64_t vec_store, const float *vec, uint32_t dims,
+                            uint64_t *out_entry);
+
+/* Deletes vector `entry` from `vec_store` (inside a transaction). Returns CDBS_OK,
+ * CDBS_E_NOT_FOUND (not a live entry), CDBS_E_INVALID_ARG (NULL/not-live),
+ * CDBS_E_SECURITY (enclave), or CDBS_E_NOMEM. */
+cdbs_status cdbs_vec_delete(cdbs_store *s, uint64_t vec_store, uint64_t entry);
+
+/* The `k` nearest committed vectors to `query` (`dims` f32, matching the
+ * collection) in `vec_store`, under the collection's base measure, nearest first.
+ * Writes up to k hits into the caller's `hits` array and the count into *n. k is
+ * 1..CDBS_MAX_VEC_K. Returns CDBS_OK; CDBS_E_INVALID_ARG (NULL/not-live/zero
+ * dims/zero k), CDBS_E_TOO_LARGE (dims or k over bound), CDBS_E_NOT_FOUND (no such
+ * collection), CDBS_E_SECURITY (enclave), or CDBS_E_NOMEM. */
+cdbs_status cdbs_vec_search(cdbs_store *s, uint64_t vec_store, const float *query, uint32_t dims,
+                            uint32_t k, cdbs_vec_hit *hits, uint32_t *n);
+
+/* Reads the next live vector entry id of `vec_store` after `after` (0 to start),
+ * ascending. *out_entry receives the id, *done is 1 when none remain (then
+ * *out_entry is untouched). The entry's vector value is read by similarity via
+ * cdbs_vec_search (a by-id vector read is a later slice). Returns CDBS_OK (with
+ * *done), CDBS_E_INVALID_ARG (NULL/not-live), CDBS_E_NOT_FOUND (no such
+ * collection), CDBS_E_SECURITY (enclave), or CDBS_E_NOMEM. */
+cdbs_status cdbs_vec_scan_next(cdbs_store *s, uint64_t vec_store, uint64_t after,
+                               uint64_t *out_entry, int *done);
 
 #ifdef __cplusplus
 }
