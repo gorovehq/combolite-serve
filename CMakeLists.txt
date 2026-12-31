@@ -222,3 +222,19 @@ target_link_libraries(test_store_arena_chaos PRIVATE cdbs_abi)
 add_test(NAME test_store_arena_chaos COMMAND test_store_arena_chaos)
 set_tests_properties(test_store_arena_chaos PROPERTIES WILL_FAIL TRUE
                      ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+
+# Time-series metric lane over the ABI (ABI 0.8, issue #44).
+add_executable(test_timeseries tests/test_timeseries.c)
+target_compile_options(test_timeseries PRIVATE ${CDBS_WARNINGS} ${CDBS_COV_FLAGS})
+target_link_options(test_timeseries PRIVATE ${CDBS_COV_FLAGS})
+target_link_libraries(test_timeseries PRIVATE cdbs_abi)
+add_test(NAME test_timeseries COMMAND test_timeseries)
+
+# red->green chaos: skip the append, so "three points after append" must FAIL
+# (proves the range read observes the writes).
+add_executable(test_timeseries_chaos tests/test_timeseries.c)
+target_compile_definitions(test_timeseries_chaos PRIVATE CDBS_TS_CHAOS=1)
+target_compile_options(test_timeseries_chaos PRIVATE ${CDBS_WARNINGS})
+target_link_libraries(test_timeseries_chaos PRIVATE cdbs_abi)
+add_test(NAME test_timeseries_chaos COMMAND test_timeseries_chaos)
+set_tests_properties(test_timeseries_chaos PROPERTIES WILL_FAIL TRUE)

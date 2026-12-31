@@ -27,6 +27,7 @@ New contributors read the log in order. Status is `Proposed` → `Accepted` →
 | [0017](0017-abi-0-6-graph-read-write.md) | ABI 0.6 — graph/link read + write (first writable non-document model; #38, extends #34/#19) | Proposed | 2026-12-31 |
 | [0018](0018-abi-0-7-vector-read-write.md) | ABI 0.7 — vector read + write (f32; k-NN search + live scan; #40, extends #32/#19) | Proposed | 2026-12-31 |
 | [0019](0019-store-handle-single-arena.md) | Single arena for the store handle (one malloc/one free + debug leak counter; #42) | Proposed | 2026-12-31 |
+| [0020](0020-abi-0-8-timeseries-read-write.md) | ABI 0.8 — time-series read + write (metric lane, single f64 field; #44) | Proposed | 2026-12-31 |
 
 > Note: ADRs 0006–0009 are merged on `main`; this B0a branch was cut before them and carries only
 > 0001–0005 locally plus the B0a records 0010–0011 — the index lists the canonical `main` sequence
