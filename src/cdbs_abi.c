@@ -1352,12 +1352,34 @@ static cdbs_status encode_vec_f32(const float *vec, uint32_t dims, uint8_t *buf,
     return CDBS_OK;
 }
 
-cdbs_status cdbs_vec_create(cdbs_store *s, const char *name, size_t nlen, uint32_t dims,
-                            uint32_t measure, const char *model, size_t model_len,
-                            const char *model_version, size_t model_version_len,
-                            uint64_t *out_store)
+/* Map a CDBS_VEC_ELEM_* to the core cdb_vector_elem; 0 for an unknown value. */
+static int vec_elem_to_core(uint32_t e, cdb_vector_elem *out)
+{
+    switch (e) {
+    case CDBS_VEC_ELEM_F32:
+        *out = CDB_VEC_F32;
+        return 1;
+    case CDBS_VEC_ELEM_F16:
+        *out = CDB_VEC_F16;
+        return 1;
+    case CDBS_VEC_ELEM_BF16:
+        *out = CDB_VEC_BF16;
+        return 1;
+    case CDBS_VEC_ELEM_I8:
+        *out = CDB_VEC_I8;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+cdbs_status cdbs_vec_create_typed(cdbs_store *s, const char *name, size_t nlen, uint32_t dims,
+                                  uint32_t elem, uint32_t measure, const char *model,
+                                  size_t model_len, const char *model_version,
+                                  size_t model_version_len, uint64_t *out_store)
 {
     cdb_vec_config cfg;
+    cdb_vector_elem ce;
     cdb_status st;
     uint64_t id = 0;
 
@@ -1367,6 +1389,8 @@ cdbs_status cdbs_vec_create(cdbs_store *s, const char *name, size_t nlen, uint32
         return CDBS_E_INVALID_ARG;
     if (nlen == 0u || dims == 0u || model_len == 0u || model_version_len == 0u)
         return CDBS_E_INVALID_ARG;
+    if (!vec_elem_to_core(elem, &ce))
+        return CDBS_E_INVALID_ARG;
     if (measure != CDBS_VEC_MEASURE_COSINE && measure != CDBS_VEC_MEASURE_DOT)
         return CDBS_E_INVALID_ARG;
     if (nlen > CDBS_MAX_COLLECTION_NAME_LEN || dims > CDBS_MAX_VEC_DIMS /* CWE-190 */
@@ -1374,7 +1398,7 @@ cdbs_status cdbs_vec_create(cdbs_store *s, const char *name, size_t nlen, uint32
         return CDBS_E_TOO_LARGE;
 
     memset(&cfg, 0, sizeof cfg);
-    cfg.elem = CDB_VEC_F32;
+    cfg.elem = ce;
     cfg.dims = dims;
     cfg.measure = measure;
     cfg.model = model;
@@ -1389,6 +1413,147 @@ cdbs_status cdbs_vec_create(cdbs_store *s, const char *name, size_t nlen, uint32
         return map_core_status(st);
 
     *out_store = id;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_vec_create(cdbs_store *s, const char *name, size_t nlen, uint32_t dims,
+                            uint32_t measure, const char *model, size_t model_len,
+                            const char *model_version, size_t model_version_len,
+                            uint64_t *out_store)
+{
+    /* The f32 convenience form of cdbs_vec_create_typed. */
+    return cdbs_vec_create_typed(s, name, nlen, dims, CDBS_VEC_ELEM_F32, measure, model, model_len,
+                                 model_version, model_version_len, out_store);
+}
+
+/* Reads a collection's element type and dimensions (caller holds the db lock).
+ * Returns a mapped status; the model buffers are required by cdb_vec_describe. */
+static cdbs_status vec_describe_locked(cdbs_store *s, uint64_t vec_store, cdb_vector_elem *elem,
+                                       uint32_t *dims)
+{
+    cdb_vec_config cfg;
+    char model[CDB_VEC_MODEL_MAX];
+    char mv[CDB_VEC_MODEL_MAX];
+    cdb_status st;
+    memset(&cfg, 0, sizeof cfg);
+    st = cdb_vec_describe(&s->db, vec_store, &cfg, model, mv);
+    if (st != CDB_OK)
+        return map_core_status(st);
+    *elem = cfg.elem;
+    *dims = cfg.dims;
+    return CDBS_OK;
+}
+
+/* Shared body for the raw (any-element-type) insert/search: discover the
+ * collection's element type, check the shape, encode `elems` (dims of that type)
+ * into `buf`. Caller holds the db lock and has run endpoint_public. */
+static cdbs_status encode_vec_raw(cdbs_store *s, uint64_t vec_store, const void *elems, uint32_t dims,
+                                  uint8_t *buf, size_t cap, size_t *out_len)
+{
+    cdb_vector_elem elem;
+    uint32_t cdims = 0;
+    cdbs_status rc = vec_describe_locked(s, vec_store, &elem, &cdims);
+    cdb_value_writer w;
+    if (rc != CDBS_OK)
+        return rc;
+    if (dims != cdims)
+        return CDBS_E_INVALID_ARG; /* shape mismatch */
+    cdb_value_writer_init(&w, buf, cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    if (cdb_value_write_vector(&w, elem, (uint64_t)dims, elems) != CDB_OK)
+        return CDBS_E_INVALID_ARG;
+    *out_len = cdb_value_writer_len(&w);
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_vec_insert_raw(cdbs_store *s, uint64_t vec_store, const void *elems, uint32_t dims,
+                                uint64_t *out_entry)
+{
+    uint8_t buf[CDBS_MAX_VEC_DIMS * 4u + 64u];
+    size_t len = 0;
+    cdb_status st;
+    cdbs_status rc;
+    uint64_t entry = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || elems == NULL || out_entry == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (dims == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (dims > CDBS_MAX_VEC_DIMS)
+        return CDBS_E_TOO_LARGE;
+
+    cdb_db_lock(&s->db);
+    rc = endpoint_public(s, vec_store);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+    rc = encode_vec_raw(s, vec_store, elems, dims, buf, sizeof buf, &len);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+    st = cdb_tx_begin(&s->db, CDB_DURABILITY_DEFAULT);
+    if (st != CDB_OK) {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_NOMEM;
+    }
+    st = cdb_vec_insert(&s->db, vec_store, buf, len, 0u, 0u, &entry);
+    if (st != CDB_OK) {
+        (void)cdb_tx_abort(&s->db);
+        cdb_db_unlock(&s->db);
+        return map_core_status(st);
+    }
+    st = cdb_tx_commit(&s->db);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+    *out_entry = entry;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_vec_search_raw(cdbs_store *s, uint64_t vec_store, const void *query, uint32_t dims,
+                                uint32_t k, cdbs_vec_hit *hits, uint32_t *n)
+{
+    uint8_t buf[CDBS_MAX_VEC_DIMS * 4u + 64u];
+    cdb_vec_hit core_hits[CDBS_MAX_VEC_K];
+    size_t len = 0;
+    size_t got = 0;
+    size_t i;
+    cdb_status st;
+    cdbs_status rc;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || query == NULL || hits == NULL || n == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (dims == 0u || k == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (dims > CDBS_MAX_VEC_DIMS || k > CDBS_MAX_VEC_K)
+        return CDBS_E_TOO_LARGE;
+
+    *n = 0;
+    cdb_db_lock(&s->db);
+    rc = endpoint_public(s, vec_store);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+    rc = encode_vec_raw(s, vec_store, query, dims, buf, sizeof buf, &len);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+    st = cdb_vec_search(&s->db, vec_store, buf, len, CDB_VEC_BASE, core_hits, (size_t)k, &got);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return map_core_status(st);
+
+    for (i = 0; i < got && i < (size_t)k; i++) {
+        hits[i].entry = core_hits[i].entry;
+        hits[i].distance = core_hits[i].distance;
+        hits[i].source_store = core_hits[i].source_store;
+        hits[i].source_entry = core_hits[i].source_entry;
+        hits[i].source_state = (uint32_t)core_hits[i].source_state;
+    }
+    *n = (uint32_t)(got < (size_t)k ? got : (size_t)k);
     return CDBS_OK;
 }
 

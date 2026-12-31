@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 9u
+#define CDBS_ABI_VERSION_MINOR 10u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -147,6 +147,14 @@ typedef struct cdbs_link {
  * canonical vector value. Element type is fixed to f32 here (the common case);
  * f16/bf16/i8/binary are a later slice. Enclave collections are refused on a
  * confidentiality boundary (CDBS_E_SECURITY), as elsewhere. */
+
+/* Vector element type; mirrors the core cdb_vector_elem values. f32 is the default
+ * (cdbs_vec_create); f16/bf16 (uint16 bit patterns) and i8 use cdbs_vec_create_typed
+ * and the raw insert/search (binary/bit-packed vectors are a later slice). */
+#define CDBS_VEC_ELEM_F32 0u
+#define CDBS_VEC_ELEM_F16 1u
+#define CDBS_VEC_ELEM_BF16 2u
+#define CDBS_VEC_ELEM_I8 3u
 
 /* Base distance measure for a collection; mirrors the core CDB_VEC_* values.
  * One of these must be passed to cdbs_vec_create (there is no query-only BASE
@@ -521,6 +529,31 @@ cdbs_status cdbs_vec_search(cdbs_store *s, uint64_t vec_store, const float *quer
  * collection), CDBS_E_SECURITY (enclave), or CDBS_E_NOMEM. */
 cdbs_status cdbs_vec_scan_next(cdbs_store *s, uint64_t vec_store, uint64_t after,
                                uint64_t *out_entry, int *done);
+
+/* ---- vector element types beyond f32 (ABI 0.10, issue #48) ------------------ */
+
+/* As cdbs_vec_create, but with an explicit element type `elem` (CDBS_VEC_ELEM_*).
+ * cdbs_vec_create is the f32 convenience form of this. Same arguments/errors as
+ * cdbs_vec_create otherwise; CDBS_E_INVALID_ARG for an unknown elem. */
+cdbs_status cdbs_vec_create_typed(cdbs_store *s, const char *name, size_t nlen, uint32_t dims,
+                                  uint32_t elem, uint32_t measure, const char *model,
+                                  size_t model_len, const char *model_version,
+                                  size_t model_version_len, uint64_t *out_store);
+
+/* Inserts a vector given as `dims` host-order elements of the collection's element
+ * type (`elems`): float for f32, uint16 bit patterns for f16/bf16, int8 for i8. The
+ * element type is read from the collection; `dims` must match. For an f32 collection
+ * this is equivalent to cdbs_vec_insert. Returns CDBS_OK; CDBS_E_INVALID_ARG
+ * (NULL/not-live/zero dims/shape or type mismatch), CDBS_E_TOO_LARGE (dims over
+ * bound), CDBS_E_NOT_FOUND (no such collection), CDBS_E_SECURITY (enclave), CDBS_E_NOMEM. */
+cdbs_status cdbs_vec_insert_raw(cdbs_store *s, uint64_t vec_store, const void *elems, uint32_t dims,
+                                uint64_t *out_entry);
+
+/* k-NN search with a query given as `dims` host-order elements of the collection's
+ * element type (as cdbs_vec_insert_raw). For an f32 collection this is equivalent to
+ * cdbs_vec_search. Same results/errors as cdbs_vec_search. */
+cdbs_status cdbs_vec_search_raw(cdbs_store *s, uint64_t vec_store, const void *query, uint32_t dims,
+                                uint32_t k, cdbs_vec_hit *hits, uint32_t *n);
 
 /* ---- time-series write + read (ABI 0.8, issue #44) ------------------------- */
 
