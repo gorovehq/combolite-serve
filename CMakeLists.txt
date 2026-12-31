@@ -270,3 +270,18 @@ target_compile_options(test_vec_elems_chaos PRIVATE ${CDBS_WARNINGS})
 target_link_libraries(test_vec_elems_chaos PRIVATE cdbs_abi)
 add_test(NAME test_vec_elems_chaos COMMAND test_vec_elems_chaos)
 set_tests_properties(test_vec_elems_chaos PROPERTIES WILL_FAIL TRUE)
+
+# Enclave lane: confidential document stores over the ABI (ABI 0.11, issue #50).
+add_executable(test_enclave tests/test_enclave.c)
+target_compile_options(test_enclave PRIVATE ${CDBS_WARNINGS} ${CDBS_COV_FLAGS})
+target_link_options(test_enclave PRIVATE ${CDBS_COV_FLAGS})
+target_link_libraries(test_enclave PRIVATE cdbs_abi)
+add_test(NAME test_enclave COMMAND test_enclave)
+
+# red->green chaos: skip the document put, so "enclave get returns the body" FAILS.
+add_executable(test_enclave_chaos tests/test_enclave.c)
+target_compile_definitions(test_enclave_chaos PRIVATE CDBS_ENCLAVE_CHAOS=1)
+target_compile_options(test_enclave_chaos PRIVATE ${CDBS_WARNINGS})
+target_link_libraries(test_enclave_chaos PRIVATE cdbs_abi)
+add_test(NAME test_enclave_chaos COMMAND test_enclave_chaos)
+set_tests_properties(test_enclave_chaos PROPERTIES WILL_FAIL TRUE)
