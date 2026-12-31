@@ -255,3 +255,18 @@ target_compile_options(test_relational_chaos PRIVATE ${CDBS_WARNINGS})
 target_link_libraries(test_relational_chaos PRIVATE cdbs_abi)
 add_test(NAME test_relational_chaos COMMAND test_relational_chaos)
 set_tests_properties(test_relational_chaos PROPERTIES WILL_FAIL TRUE)
+
+# Vector element types beyond f32 over the ABI (ABI 0.10, issue #48).
+add_executable(test_vec_elems tests/test_vec_elems.c)
+target_compile_options(test_vec_elems PRIVATE ${CDBS_WARNINGS} ${CDBS_COV_FLAGS})
+target_link_options(test_vec_elems PRIVATE ${CDBS_COV_FLAGS})
+target_link_libraries(test_vec_elems PRIVATE cdbs_abi)
+add_test(NAME test_vec_elems COMMAND test_vec_elems)
+
+# red->green chaos: skip the i8 inserts, so "i8 search finds three" must FAIL.
+add_executable(test_vec_elems_chaos tests/test_vec_elems.c)
+target_compile_definitions(test_vec_elems_chaos PRIVATE CDBS_VECELEM_CHAOS=1)
+target_compile_options(test_vec_elems_chaos PRIVATE ${CDBS_WARNINGS})
+target_link_libraries(test_vec_elems_chaos PRIVATE cdbs_abi)
+add_test(NAME test_vec_elems_chaos COMMAND test_vec_elems_chaos)
+set_tests_properties(test_vec_elems_chaos PROPERTIES WILL_FAIL TRUE)
