@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "combolite/cdb_common.h"
+#include "combolite/cdb_crypto.h"
 #include "combolite/cdb_env.h"
 #include "combolite/cdb_value.h"
 
@@ -82,6 +83,11 @@ struct cdbs_store {
     cdb_env env;
     int db_open;       /* 1 once cdb_db_open succeeded (so close calls cdb_db_close) */
     uint64_t store_id; /* the core document pool named by `namespace` */
+
+    /* Master-key provisioning (ABI 0.11): an owned copy of the key reference, so
+     * the pointer in cfg outlives the open call. has_mk gates the enclave lane. */
+    int has_mk;
+    char mk_uri[CDBS_MAX_KEYREF_LEN + 1];
 
     /* One heap arena backs every fixed-size, handle-lifetime buffer below, the
      * in-handle key-index array, and the namespace string: one malloc, one free.
@@ -151,6 +157,8 @@ static cdbs_status map_core_status(cdb_status st)
         return CDBS_E_EXISTS; /* 0.6: name/pair already present (e.g. a live link) */
     case CDB_E_SECURITY:
         return CDBS_E_SECURITY; /* 0.5/0.6: confidentiality boundary */
+    case CDB_E_UNSUPPORTED:
+        return CDBS_E_UNSUPPORTED; /* 0.11: model not wired for this path (e.g. enclave) */
     case CDB_E_SCHEMA:
         return CDBS_E_INVALID_ARG; /* 0.9: wrong-type value / unknown or not-null column */
     case CDB_E_OVERFLOW:
@@ -364,6 +372,16 @@ static cdbs_status store_alloc_buffers(cdbs_store *s, const char *ns, size_t ns_
     s->cfg.doc_stage = s->doc_stage;
     s->cfg.doc_stage_size = doc_stage_sz;
     s->cfg.durability = CDB_DURABILITY_FULL;
+    /* Master-key provisioning (ABI 0.11): when a key reference was supplied, resolve
+     * the database master key at open and select AES-256-GCM at rest, enabling the
+     * enclave lane. mk_uri is an owned copy (outlives the open). */
+    if (s->has_mk) {
+        s->cfg.master_key_uri = s->mk_uri;
+        s->cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    } else {
+        s->cfg.master_key_uri = NULL;
+        s->cfg.aead_alg = CDB_AEAD_NONE;
+    }
     return CDBS_OK;
 }
 
@@ -468,7 +486,7 @@ static cdbs_status store_open_core(cdbs_store *s, const char *path)
 
     st = cdb_db_open(&s->db, &s->env, path, &s->cfg, &h);
     if (st != CDB_OK)
-        return CDBS_E_NOMEM;
+        return s->has_mk ? map_core_status(st) : CDBS_E_NOMEM; /* surface key errors */
     s->db_open = 1;
 
     st = cdb_db_find_store(&s->db, s->ns, s->ns_len, &id, &found);
@@ -487,7 +505,10 @@ static cdbs_status store_open_core(cdbs_store *s, const char *path)
     return store_rehydrate_index(s);
 }
 
-cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *namespace)
+/* Shared open: `master_key_uri` NULL for the plain form, else provisions the master
+ * key (copied into the handle) enabling the enclave lane. */
+static cdbs_status store_open_common(cdbs_store **out, const char *path, const char *namespace,
+                                     const char *master_key_uri)
 {
     cdbs_store *s;
     size_t ns_len;
@@ -504,11 +525,26 @@ cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *name
         return CDBS_E_INVALID_ARG;
     if (ns_len > CDBS_MAX_NAMESPACE_LEN)
         return CDBS_E_TOO_LARGE;
+    if (master_key_uri != NULL) {
+        size_t mklen = strlen(master_key_uri);
+        if (mklen == 0)
+            return CDBS_E_INVALID_ARG;
+        if (mklen > CDBS_MAX_KEYREF_LEN)
+            return CDBS_E_TOO_LARGE;
+    }
 
     s = calloc(1, sizeof *s);
     if (s == NULL)
         return CDBS_E_NOMEM;
     s->magic = CDBS_STORE_MAGIC_LIVE;
+    if (master_key_uri != NULL) {
+        /* Owned copy: cfg.master_key_uri must outlive the open call. Length was
+         * bounded to CDBS_MAX_KEYREF_LEN above, so this fits mk_uri. */
+        size_t mklen = strlen(master_key_uri);
+        memcpy(s->mk_uri, master_key_uri, mklen);
+        s->mk_uri[mklen] = '\0';
+        s->has_mk = 1;
+    }
 
     /* One arena backs every handle buffer, the key index, and the namespace copy
      * (stored NUL-terminated); ns_len is bounded above. */
@@ -526,6 +562,19 @@ cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *name
 
     *out = s;
     return CDBS_OK;
+}
+
+cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *namespace)
+{
+    return store_open_common(out, path, namespace, NULL);
+}
+
+cdbs_status cdbs_store_open_keyed(cdbs_store **out, const char *path, const char *namespace,
+                                  const char *master_key_uri)
+{
+    if (master_key_uri == NULL)
+        return CDBS_E_INVALID_ARG;
+    return store_open_common(out, path, namespace, master_key_uri);
 }
 
 /* Linear lookup in the in-handle key index. Returns the slot index via *pos and
@@ -2150,5 +2199,190 @@ cdbs_status cdbs_table_insert(cdbs_store *s, uint64_t table_store, const cdbs_fi
         return CDBS_E_NOMEM;
 
     *out_entry = entry;
+    return CDBS_OK;
+}
+
+/* ---- enclave lane (ABI 0.11, issue #50) ------------------------------------
+ *
+ * Confidential document stores: a thin, lock-held wrapper over the core enclave
+ * primitives (cdb_db_create_enclave / _open_enclave / _create_store_in_enclave,
+ * src/cdb_db.h). All enclave semantics -- key wrapping, domain stamping, at-rest
+ * encryption -- stay in core. The handle must carry a master key (opened with
+ * cdbs_store_open_keyed); without one the core fails these closed (CDB_E_SECURITY).
+ * The public read/write surface still refuses enclave stores via endpoint_public,
+ * so an enclave's rows are reachable ONLY here, and only while its enclave is open.
+ */
+
+cdbs_status cdbs_enclave_create(cdbs_store *s, const char *key_ref, size_t key_ref_len,
+                                uint64_t *out_enclave)
+{
+    cdb_status st;
+    uint64_t id = 0;
+    char ref[CDBS_MAX_KEYREF_LEN + 1];
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || key_ref == NULL || out_enclave == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (key_ref_len == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (key_ref_len > CDBS_MAX_KEYREF_LEN) /* CWE-190 */
+        return CDBS_E_TOO_LARGE;
+    /* The core takes a NUL-terminated key reference; copy into a bounded buffer. */
+    memcpy(ref, key_ref, key_ref_len);
+    ref[key_ref_len] = '\0';
+
+    cdb_db_lock(&s->db);
+    st = cdb_db_create_enclave(&s->db, ref, 0u, 0u, &id); /* self-committing; opens it */
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return map_core_status(st);
+
+    *out_enclave = id;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_enclave_open(cdbs_store *s, uint64_t enclave_id)
+{
+    cdb_status st;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE)
+        return CDBS_E_INVALID_ARG;
+
+    cdb_db_lock(&s->db);
+    st = cdb_db_open_enclave(&s->db, enclave_id);
+    cdb_db_unlock(&s->db);
+    return st == CDB_OK ? CDBS_OK : map_core_status(st);
+}
+
+cdbs_status cdbs_enclave_create_doc_store(cdbs_store *s, const char *name, size_t nlen,
+                                          uint64_t enclave_id, uint64_t *out_store)
+{
+    cdb_status st;
+    uint64_t id = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || name == NULL || out_store == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (nlen == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (nlen > CDBS_MAX_COLLECTION_NAME_LEN) /* CWE-190 */
+        return CDBS_E_TOO_LARGE;
+
+    cdb_db_lock(&s->db);
+    st = cdb_db_create_store_in_enclave(&s->db, name, nlen, CDB_MODEL_DOCUMENT, enclave_id, &id);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return map_core_status(st);
+
+    *out_store = id;
+    return CDBS_OK;
+}
+
+/* True if `store` is a known enclave (domain != 0) store. A public store (domain 0)
+ * is refused on the enclave path so a confidential body is never written in the
+ * clear; an unknown store also reads back domain 0 and is likewise refused. */
+static int store_is_enclave(cdbs_store *s, uint64_t store)
+{
+    return cdb_db_store_domain(&s->db, store) != 0u;
+}
+
+cdbs_status cdbs_enclave_doc_put(cdbs_store *s, uint64_t enc_store, const uint8_t *body,
+                                 size_t body_len, uint64_t *out_entry)
+{
+    cdb_status st;
+    uint64_t entry = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || body == NULL || out_entry == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (body_len == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (body_len > CDBS_MAX_VAL_LEN) /* CWE-190 */
+        return CDBS_E_TOO_LARGE;
+
+    cdb_db_lock(&s->db);
+    if (!store_is_enclave(s, enc_store)) { /* fail-closed: never plaintext into a public store */
+        cdb_db_unlock(&s->db);
+        return CDBS_E_INVALID_ARG;
+    }
+    /* Wrap the opaque body as a canonical document {1: binary(body)} (cdb_doc_insert
+     * takes a canonical cdb_value, as the KV path does); cdbs_enclave_doc_get
+     * decodes field 1 back to the caller's bytes. */
+    {
+        cdb_value_writer w;
+        size_t enc_len;
+        cdb_value_writer_init(&w, s->enc_buf, s->enc_cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+        cdb_value_begin_object(&w);
+        cdb_value_field(&w, CDBS_DOC_FIELD_VALUE);
+        cdb_value_write_binary(&w, body, body_len);
+        cdb_value_end_object(&w);
+        enc_len = cdb_value_writer_len(&w);
+        if (enc_len == 0u) { /* writer overflow */
+            cdb_db_unlock(&s->db);
+            return CDBS_E_TOO_LARGE;
+        }
+        st = cdb_tx_begin(&s->db, CDB_DURABILITY_DEFAULT);
+        if (st != CDB_OK) {
+            cdb_db_unlock(&s->db);
+            return CDBS_E_NOMEM;
+        }
+        st = cdb_doc_insert(&s->db, enc_store, NULL, 0, s->enc_buf, enc_len, &entry);
+    }
+    if (st != CDB_OK) {
+        (void)cdb_tx_abort(&s->db);
+        cdb_db_unlock(&s->db);
+        return map_core_status(st); /* CDB_E_SECURITY if the enclave is not open */
+    }
+    st = cdb_tx_commit(&s->db);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+
+    *out_entry = entry;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_enclave_doc_get(cdbs_store *s, uint64_t enc_store, uint64_t entry, uint8_t *buf,
+                                 size_t cap, size_t *out_len)
+{
+    cdb_status st;
+    size_t blen = 0;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || out_len == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (buf == NULL && cap != 0u)
+        return CDBS_E_INVALID_ARG;
+
+    cdb_db_lock(&s->db);
+    if (!store_is_enclave(s, enc_store)) {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_INVALID_ARG;
+    }
+    /* Read the canonical document into the decode scratch, then return field 1
+     * (the opaque body stored by cdbs_enclave_doc_put). */
+    st = cdb_doc_get(&s->db, enc_store, entry, 0u, s->dec_buf, s->dec_cap, &blen, NULL, 0, NULL,
+                     NULL);
+    if (st != CDB_OK) {
+        cdb_db_unlock(&s->db);
+        return map_core_status(st); /* CDB_E_SECURITY if the enclave is not open */
+    }
+    {
+        cdb_value obj, f;
+        int found = 0;
+        if (cdb_value_read(s->dec_buf, blen, CDB_ORDER_LITTLE, &obj) != CDB_OK ||
+            cdb_value_object_get(&obj, CDB_ORDER_LITTLE, CDBS_DOC_FIELD_VALUE, &f, &found) !=
+                CDB_OK ||
+            !found || f.type != CDB_TYPE_BINARY) {
+            cdb_db_unlock(&s->db);
+            return CDBS_E_NOT_FOUND; /* corrupt/foreign body shape */
+        }
+        if (f.payload_len > cap) {
+            *out_len = f.payload_len; /* report needed size; nothing copied */
+            cdb_db_unlock(&s->db);
+            return CDBS_E_BUFFER_TOO_SMALL;
+        }
+        if (f.payload_len > 0u)
+            memcpy(buf, f.payload, f.payload_len);
+        blen = f.payload_len;
+    }
+    cdb_db_unlock(&s->db);
+    *out_len = blen;
     return CDBS_OK;
 }

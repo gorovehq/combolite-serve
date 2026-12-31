@@ -49,7 +49,7 @@ extern "C" {
  * the MINOR; a breaking change to an existing symbol bumps the MAJOR. B0b pins
  * the MAJOR it binds against. */
 #define CDBS_ABI_VERSION_MAJOR 0u
-#define CDBS_ABI_VERSION_MINOR 10u
+#define CDBS_ABI_VERSION_MINOR 11u
 #define CDBS_ABI_VERSION ((CDBS_ABI_VERSION_MAJOR << 16) | CDBS_ABI_VERSION_MINOR)
 
 /* Explicit upper bounds on every untrusted length (CWE-190 / ADR-0011). A length
@@ -228,6 +228,11 @@ typedef struct cdbs_vec_hit {
 
 #define CDBS_MAX_TABLE_COLUMNS ((uint32_t)64u) /* mirrors CDB_TABLE_MAX_COLUMNS */
 
+/* Largest key-reference string for the master key and an enclave key (ABI 0.11);
+ * mirrors CDB_ENCLAVE_KEYREF_MAX. A key reference is a URI like "env://VAR", never
+ * an inlined key (SECURITY: keep real keys out of argv/env dumps/logs). */
+#define CDBS_MAX_KEYREF_LEN ((size_t)256u)
+
 /* A column in a CREATE: name + value type (CDBS_VAL_* except NULL) + not-null flag. */
 typedef struct cdbs_column {
     const char *name;
@@ -273,6 +278,68 @@ typedef struct cdbs_store cdbs_store;
  *   CDBS_E_NOMEM         an allocation or the core open failed (partial-open
  *                        acquisitions are released before returning). */
 cdbs_status cdbs_store_open(cdbs_store **out, const char *path, const char *namespace);
+
+/* As cdbs_store_open, but provisions the database master key from `master_key_uri`
+ * (ABI 0.11, issue #50), enabling the enclave lane below. The URI is a key
+ * reference resolved at open -- the built-in provider is "env://VAR" (VAR holds a
+ * 64-hex-char / 32-byte key); AES-256-GCM is selected at rest. The string is
+ * copied (the caller need not keep it). cdbs_store_open is the no-master-key form;
+ * without a master key every enclave call fails CDBS_E_SECURITY. Same errors as
+ * cdbs_store_open, plus CDBS_E_TOO_LARGE if the URI exceeds CDBS_MAX_KEYREF_LEN and
+ * CDBS_E_NOMEM / CDBS_E_SECURITY if the key cannot be resolved/authenticated.
+ * SECURITY: pass a URI that references a secret, never an inlined key. */
+cdbs_status cdbs_store_open_keyed(cdbs_store **out, const char *path, const char *namespace,
+                                  const char *master_key_uri);
+
+/* ---- enclave lane: confidential document stores (ABI 0.11, issue #50) --------
+ *
+ * An enclave is an encryption domain with its own key; a document store created
+ * inside it is encrypted at rest under that key. The handle must have been opened
+ * with cdbs_store_open_keyed (a master key), or every call here fails closed
+ * (CDBS_E_SECURITY). Enclave stores are NOT reachable through the public read/
+ * write surface (cdbs_row_scan_next, cdbs_kv_*, the per-model lanes all refuse a
+ * domain != 0 store with CDBS_E_SECURITY) -- only through these calls, and a
+ * store's rows decrypt only while its enclave is open in the session. */
+
+/* Creates an enclave (and opens it in this session), returning its id via
+ * *out_enclave. `key_ref` is a key reference (e.g. "env://VAR", <= CDBS_MAX_KEYREF_LEN
+ * bytes) recorded so the enclave reopens later via cdbs_enclave_open. Self-committing
+ * (a catalog change). Returns CDBS_OK; CDBS_E_INVALID_ARG (NULL/zero/over-long
+ * key_ref, NULL out), CDBS_E_SECURITY (no master key provisioned), CDBS_E_NOMEM. */
+cdbs_status cdbs_enclave_create(cdbs_store *s, const char *key_ref, size_t key_ref_len,
+                                uint64_t *out_enclave);
+
+/* Opens an existing enclave (by id) in this session so its stores decrypt. The
+ * recorded key reference is resolved and authenticated. Returns CDBS_OK;
+ * CDBS_E_INVALID_ARG (NULL s), CDBS_E_SECURITY (no master key, or the key does not
+ * authenticate), CDBS_E_NOT_FOUND (not an enclave, or a dropped one). */
+cdbs_status cdbs_enclave_open(cdbs_store *s, uint64_t enclave_id);
+
+/* Creates a DOCUMENT store inside the open enclave `enclave_id`, returning its id
+ * via *out_store. The enclave must be open (its key encrypts the store's pages).
+ * Returns CDBS_OK; CDBS_E_INVALID_ARG (NULL/empty/over-long name, NULL out),
+ * CDBS_E_TOO_LARGE (name over CDBS_MAX_COLLECTION_NAME_LEN), CDBS_E_SECURITY (the
+ * enclave is not open), CDBS_E_NOMEM. */
+cdbs_status cdbs_enclave_create_doc_store(cdbs_store *s, const char *name, size_t nlen,
+                                          uint64_t enclave_id, uint64_t *out_store);
+
+/* Inserts a document `body` (body_len opaque bytes) into the enclave document store
+ * `enc_store`, returning its entry id via *out_entry. The store must belong to an
+ * enclave that is open; the bytes are encrypted at rest. Returns CDBS_OK;
+ * CDBS_E_INVALID_ARG (NULL/zero body, NULL out, or `enc_store` is a public store --
+ * use cdbs_kv_put), CDBS_E_TOO_LARGE (body over the document bound),
+ * CDBS_E_NOT_FOUND (no such store), CDBS_E_SECURITY (enclave not open), CDBS_E_NOMEM. */
+cdbs_status cdbs_enclave_doc_put(cdbs_store *s, uint64_t enc_store, const uint8_t *body,
+                                 size_t body_len, uint64_t *out_entry);
+
+/* Copies the document `entry` of the enclave store `enc_store` into `buf` (cap
+ * bytes), its length via *out_len. The enclave must be open (else CDBS_E_SECURITY).
+ * Returns CDBS_OK; CDBS_E_INVALID_ARG (NULL s/out_len, or a public store),
+ * CDBS_E_BUFFER_TOO_SMALL (*out_len = needed, nothing copied; buf may be NULL when
+ * cap == 0 as a size probe), CDBS_E_NOT_FOUND (no such store/entry),
+ * CDBS_E_SECURITY (enclave not open). */
+cdbs_status cdbs_enclave_doc_get(cdbs_store *s, uint64_t enc_store, uint64_t entry, uint8_t *buf,
+                                 size_t cap, size_t *out_len);
 
 /* Stores `val` (vlen bytes) under `key` (klen bytes); a second put on the same
  * key replaces the prior value (upsert). key/val are copied; neither pointer is
