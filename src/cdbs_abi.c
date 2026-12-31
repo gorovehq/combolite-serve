@@ -151,6 +151,10 @@ static cdbs_status map_core_status(cdb_status st)
         return CDBS_E_EXISTS; /* 0.6: name/pair already present (e.g. a live link) */
     case CDB_E_SECURITY:
         return CDBS_E_SECURITY; /* 0.5/0.6: confidentiality boundary */
+    case CDB_E_SCHEMA:
+        return CDBS_E_INVALID_ARG; /* 0.9: wrong-type value / unknown or not-null column */
+    case CDB_E_OVERFLOW:
+        return CDBS_E_TOO_LARGE; /* 0.9: row or an index key too large */
     default:
         return CDBS_E_NOMEM;
     }
@@ -1772,5 +1776,214 @@ cdbs_status cdbs_ts_range(cdbs_store *s, uint64_t ts_store, uint64_t series, int
     *n = total;
     if (next != NULL)
         *next = nxt;
+    return CDBS_OK;
+}
+
+/* ================================================================ relational
+ * Table lane over the port (ABI 0.9, issue #46): create a typed row-layout table
+ * and insert typed rows. Rows are read back through the 0.5 inspection surface
+ * (cdbs_row_scan_next). Values cross the ABI as a tagged cdbs_value; a row is a set
+ * of (field id, value) pairs the wrapper encodes to the core canonical row object.
+ * Writes are transactional under the db lock; enclave tables are refused. */
+
+/* Map a CDBS_VAL_* column/value type to the core cdb_value_type. Returns 0 for a
+ * value that is not a legal column type (NULL or unknown). */
+static int cdbs_type_to_core(uint32_t t, cdb_value_type *out)
+{
+    switch (t) {
+    case CDBS_VAL_INT:
+        *out = CDB_TYPE_INT;
+        return 1;
+    case CDBS_VAL_F64:
+        *out = CDB_TYPE_F64;
+        return 1;
+    case CDBS_VAL_BOOL:
+        *out = CDB_TYPE_BOOL;
+        return 1;
+    case CDBS_VAL_STRING:
+        *out = CDB_TYPE_STRING;
+        return 1;
+    case CDBS_VAL_BINARY:
+        *out = CDB_TYPE_BINARY;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Write one tagged value into the row writer. */
+static cdbs_status write_cell(cdb_value_writer *w, const cdbs_value *v)
+{
+    cdb_status st;
+    switch (v->type) {
+    case CDBS_VAL_NULL:
+        st = cdb_value_write_null(w);
+        break;
+    case CDBS_VAL_INT:
+        st = cdb_value_write_int(w, v->i64);
+        break;
+    case CDBS_VAL_F64:
+        st = cdb_value_write_f64(w, v->f64);
+        break;
+    case CDBS_VAL_BOOL:
+        st = cdb_value_write_bool(w, v->boolean ? 1 : 0);
+        break;
+    case CDBS_VAL_STRING:
+        if (v->ptr == NULL)
+            return CDBS_E_INVALID_ARG;
+        st = cdb_value_write_string(w, (const char *)v->ptr, v->len);
+        break;
+    case CDBS_VAL_BINARY:
+        if (v->ptr == NULL)
+            return CDBS_E_INVALID_ARG;
+        st = cdb_value_write_binary(w, v->ptr, v->len);
+        break;
+    default:
+        return CDBS_E_INVALID_ARG;
+    }
+    return st == CDB_OK ? CDBS_OK : map_core_status(st);
+}
+
+cdbs_status cdbs_table_create(cdbs_store *s, const char *name, size_t nlen, const cdbs_column *cols,
+                              uint32_t ncols, uint64_t *out_store, uint64_t *out_field_ids)
+{
+    cdb_table_column core_cols[CDBS_MAX_TABLE_COLUMNS];
+    cdb_table_def def;
+    cdb_status st;
+    uint64_t id = 0;
+    uint32_t i;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || name == NULL || cols == NULL
+        || out_store == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (nlen == 0u || ncols == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (nlen > CDBS_MAX_COLLECTION_NAME_LEN || ncols > CDBS_MAX_TABLE_COLUMNS) /* CWE-190 */
+        return CDBS_E_TOO_LARGE;
+
+    memset(core_cols, 0, sizeof core_cols);
+    for (i = 0; i < ncols; i++) {
+        cdb_value_type ct;
+        if (cols[i].name == NULL || cols[i].name_len == 0u)
+            return CDBS_E_INVALID_ARG;
+        if (cols[i].name_len > CDBS_MAX_COLLECTION_NAME_LEN)
+            return CDBS_E_TOO_LARGE;
+        if (!cdbs_type_to_core(cols[i].type, &ct))
+            return CDBS_E_INVALID_ARG;
+        core_cols[i].name = cols[i].name;
+        core_cols[i].name_len = cols[i].name_len;
+        core_cols[i].type = ct;
+        core_cols[i].not_null = cols[i].not_null ? 1 : 0;
+        core_cols[i].default_value = NULL;
+        core_cols[i].default_len = 0;
+    }
+
+    memset(&def, 0, sizeof def);
+    def.columns = core_cols;
+    def.ncolumns = ncols;
+    def.primary_key = NULL;
+    def.npk = 0;
+    def.keep = 0;
+    def.layout = CDB_TABLE_LAYOUT_ROW;
+
+    cdb_db_lock(&s->db);
+    st = cdb_table_create(&s->db, name, nlen, &def, &id); /* self-committing */
+    if (st != CDB_OK) {
+        cdb_db_unlock(&s->db);
+        return map_core_status(st);
+    }
+    if (out_field_ids != NULL) {
+        for (i = 0; i < ncols; i++) {
+            st = cdb_table_column_id(&s->db, id, cols[i].name, cols[i].name_len, &out_field_ids[i]);
+            if (st != CDB_OK) {
+                cdb_db_unlock(&s->db);
+                return map_core_status(st);
+            }
+        }
+    }
+    cdb_db_unlock(&s->db);
+
+    *out_store = id;
+    return CDBS_OK;
+}
+
+cdbs_status cdbs_table_insert(cdbs_store *s, uint64_t table_store, const cdbs_field_value *fields,
+                              uint32_t nfields, uint64_t *out_entry)
+{
+    cdbs_field_value sorted[CDBS_MAX_TABLE_COLUMNS];
+    cdb_value_writer w;
+    cdb_status st;
+    cdbs_status rc;
+    uint64_t entry = 0;
+    size_t len;
+    uint32_t i, j;
+
+    if (s == NULL || s->magic != CDBS_STORE_MAGIC_LIVE || fields == NULL || out_entry == NULL)
+        return CDBS_E_INVALID_ARG;
+    if (nfields == 0u)
+        return CDBS_E_INVALID_ARG;
+    if (nfields > CDBS_MAX_TABLE_COLUMNS)
+        return CDBS_E_TOO_LARGE;
+
+    /* The canonical object directory is ordered by field id; sort the caller's
+     * pairs so order of presentation does not matter (insertion sort, n <= 64). */
+    for (i = 0; i < nfields; i++)
+        sorted[i] = fields[i];
+    for (i = 1; i < nfields; i++) {
+        cdbs_field_value key = sorted[i];
+        j = i;
+        while (j > 0u && sorted[j - 1u].field_id > key.field_id) {
+            sorted[j] = sorted[j - 1u];
+            j--;
+        }
+        sorted[j] = key;
+    }
+
+    cdb_db_lock(&s->db);
+    rc = endpoint_public(s, table_store);
+    if (rc != CDBS_OK) {
+        cdb_db_unlock(&s->db);
+        return rc;
+    }
+
+    cdb_value_writer_init(&w, s->enc_buf, s->enc_cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    if (cdb_value_begin_object(&w) != CDB_OK) {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_TOO_LARGE;
+    }
+    for (i = 0; i < nfields; i++) {
+        if (cdb_value_field(&w, sorted[i].field_id) != CDB_OK) {
+            cdb_db_unlock(&s->db);
+            return CDBS_E_INVALID_ARG; /* duplicate or non-increasing field id */
+        }
+        rc = write_cell(&w, &sorted[i].value);
+        if (rc != CDBS_OK) {
+            cdb_db_unlock(&s->db);
+            return rc;
+        }
+    }
+    if (cdb_value_end_object(&w) != CDB_OK) {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_TOO_LARGE;
+    }
+    len = cdb_value_writer_len(&w);
+
+    st = cdb_tx_begin(&s->db, CDB_DURABILITY_DEFAULT);
+    if (st != CDB_OK) {
+        cdb_db_unlock(&s->db);
+        return CDBS_E_NOMEM;
+    }
+    st = cdb_table_insert(&s->db, table_store, s->enc_buf, len, &entry);
+    if (st != CDB_OK) {
+        (void)cdb_tx_abort(&s->db);
+        cdb_db_unlock(&s->db);
+        return map_core_status(st);
+    }
+    st = cdb_tx_commit(&s->db);
+    cdb_db_unlock(&s->db);
+    if (st != CDB_OK)
+        return CDBS_E_NOMEM;
+
+    *out_entry = entry;
     return CDBS_OK;
 }
